@@ -445,6 +445,7 @@ impl App {
         });
 
         on!(on_toggle_accounts, |app| {
+            commands::record_activity(&app.state);
             app.universe.state.borrow_mut().accounts_open = true;
             app.render()
         });
@@ -500,6 +501,7 @@ impl App {
             .spawn(|app| async move { app.load_settings().await }));
 
         on!(on_open_care, |app| {
+            commands::record_activity(&app.state);
             app.universe.state.borrow_mut().care = Some(String::new());
             app.render()
         });
@@ -681,6 +683,7 @@ impl App {
             return;
         }
         let status = self.state.auth.status();
+        commands::record_activity(&self.state);
         let account = Account {
             uuid: status.uuid.unwrap_or_default(),
             name: status.username.unwrap_or_default(),
@@ -1084,6 +1087,7 @@ impl App {
     // ---- Worlds
 
     fn open_page(self: &Rc<Self>, page: Page) {
+        commands::record_activity(&self.state);
         {
             let mut state = self.universe.state.borrow_mut();
             if state.page == page || state.page == Page::Welcome {
@@ -1191,6 +1195,7 @@ impl App {
     }
 
     async fn reload_worlds(self: &Rc<Self>) {
+        commands::record_activity(&self.state);
         if self.universe.state.borrow().signed_out {
             // The login has ended on the server: confirm it again.
             self.add_account();
@@ -1205,6 +1210,7 @@ impl App {
     }
 
     fn choose_world(self: &Rc<Self>, id: String) {
+        commands::record_activity(&self.state);
         self.close_popups();
         self.window.invoke_refocus();
         {
@@ -1242,6 +1248,7 @@ impl App {
     }
 
     fn about_world(&self, id: &str) {
+        commands::record_activity(&self.state);
         self.close_popups();
         let found = self
             .universe
@@ -1285,6 +1292,7 @@ impl App {
 
     /// The main button: reads the saved settings of this world, then starts it.
     pub(super) async fn depart(self: &Rc<Self>, warned: bool) {
+        commands::record_activity(&self.state);
         let (Some(project), Some(build)) = (self.selected_project(), self.selected_build()) else {
             return;
         };
@@ -1476,6 +1484,7 @@ impl App {
     }
 
     fn edit(self: &Rc<Self>, change: impl FnOnce(&mut Choice)) {
+        commands::record_activity(&self.state);
         {
             let mut state = self.universe.state.borrow_mut();
             state.settings_status.clear();
@@ -1556,6 +1565,7 @@ impl App {
     }
 
     fn save_settings(self: &Rc<Self>) {
+        commands::record_activity(&self.state);
         let saved = {
             let mut state = self.universe.state.borrow_mut();
             let State {

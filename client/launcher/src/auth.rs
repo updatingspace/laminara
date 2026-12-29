@@ -3,12 +3,15 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use keyring::Entry;
 use laminara_core::account::GameSession;
 use laminara_core::secrets::{delete_password, read_password};
 use laminara_core::state::Account;
 use zeroize::Zeroizing;
+
+pub const ACTIVITY_INTERVAL: Duration = Duration::from_secs(300);
 
 pub struct Session {
     pub account: Account,
@@ -189,6 +192,8 @@ pub struct AuthManager {
     /// A rotation invalidates the previous secret immediately. If the vault
     /// fails to write, never send its obsolete token again during this run.
     pending_refresh: Mutex<HashMap<String, Zeroizing<String>>>,
+    pending_game: Mutex<Option<(Instant, String)>>,
+    last_activity: Mutex<Option<Instant>>,
     pub operation: tokio::sync::Mutex<()>,
     session: Mutex<Option<Session>>,
     generation: AtomicU64,
@@ -322,12 +327,16 @@ impl AuthManager {
     }
 
     pub fn set_session(&self, session: Session) -> u64 {
+        *self.pending_game.lock().unwrap() = None;
+        *self.last_activity.lock().unwrap() = None;
         *self.session.lock().unwrap() = Some(session);
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn clear_session(&self) {
         *self.session.lock().unwrap() = None;
+        *self.pending_game.lock().unwrap() = None;
+        *self.last_activity.lock().unwrap() = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -371,6 +380,42 @@ impl AuthManager {
             .unwrap()
             .as_ref()
             .map(|s| s.game.clone())
+    }
+
+    /// Keep a retry tied to the same login and game pair across failed starts.
+    /// Game renewal and session changes hold the account operation lock.
+    pub fn game_renewal_id(&self, now: Instant) -> String {
+        let mut pending = self.pending_game.lock().unwrap();
+        if let Some((started, id)) = &*pending
+            && now.duration_since(*started) < Duration::from_secs(120)
+        {
+            return id.clone();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        *pending = Some((now, id.clone()));
+        id
+    }
+
+    pub fn finish_game_renewal(&self, game: &GameSession) {
+        if let Some(session) = self.session.lock().unwrap().as_mut() {
+            session.game = game.clone();
+        }
+        *self.pending_game.lock().unwrap() = None;
+    }
+
+    /// Never rotate or extend a login merely to report activity.
+    pub fn activity_access(&self, now: Instant, unix_nanos: i64) -> Option<String> {
+        let session = self.session.lock().unwrap();
+        let current = session.as_ref()?;
+        if current.access.is_empty() || current.access_expires_unix_nanos <= unix_nanos {
+            return None;
+        }
+        let mut last = self.last_activity.lock().unwrap();
+        if last.is_some_and(|sent| now.duration_since(sent) < ACTIVITY_INTERVAL) {
+            return None;
+        }
+        *last = Some(now);
+        Some(current.access.to_string())
     }
 
     pub fn identity(&self) -> Option<(String, String, String)> {

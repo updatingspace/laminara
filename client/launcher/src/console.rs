@@ -60,8 +60,15 @@ pub fn watch(state: Arc<AppState>, build: &str, mut child: Child) -> RunningGame
             })
         };
 
+        let activity = async {
+            loop {
+                crate::commands::record_activity(&state);
+                tokio::time::sleep(crate::auth::ACTIVITY_INTERVAL).await;
+            }
+        };
         let (status, stopped) = tokio::select! {
             status = child.wait() => (status.ok(), false),
+            _ = activity => unreachable!(),
             _ = cancelled.cancelled() => {
                 let _ = child.kill().await;
                 (child.wait().await.ok(), true)

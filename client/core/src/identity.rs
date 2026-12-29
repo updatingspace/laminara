@@ -305,7 +305,7 @@ impl IdentityClient {
         url
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>)> {
+    async fn receive(&self, request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>)> {
         let mut response = request
             .send()
             .await
@@ -322,6 +322,11 @@ impl IdentityClient {
             }
             body.extend_from_slice(&chunk);
         }
+        Ok((status, body))
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>)> {
+        let (status, body) = self.receive(request).await?;
         match status {
             200..=299 => Ok((status, body)),
             401 => Err(IdentityError::LoginRequired),
@@ -415,6 +420,66 @@ impl IdentityClient {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn record_activity(&self, access: &str) -> Result<()> {
+        self.send(
+            self.http
+                .post(self.endpoint(&["v1", "session", "activity"]))
+                .bearer_auth(access),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Validate the game credentials immediately before starting the game.
+    /// Only an expired token is rotated. A retry must reuse the operation ID.
+    pub async fn renew_game(
+        &self,
+        access: &str,
+        game: &GameSession,
+        operation: &str,
+    ) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Replacement {
+            access_token: String,
+            client_token: String,
+            expires_at_unix_ms: i64,
+        }
+        let request = self
+            .http
+            .post(self.endpoint(&["v1", "session", "game-renew"]))
+            .bearer_auth(access)
+            .header("Idempotency-Key", operation)
+            .json(&serde_json::json!({
+                "access_token": game.access_token,
+                "client_token": game.client_token,
+            }));
+        let (status, body) = self.receive(request).await?;
+        match status {
+            204 => Ok(None),
+            200 => {
+                let next: Replacement = serde_json::from_slice(&body)
+                    .map_err(|_| unavailable("unexpected game renewal reply"))?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if next.client_token != game.client_token
+                    || next.access_token.is_empty()
+                    || next.access_token.len() > 256
+                    || next.access_token.contains(['\n', '\r'])
+                    || next.expires_at_unix_ms <= now
+                {
+                    return Err(unavailable("invalid game renewal reply"));
+                }
+                Ok(Some(next.access_token))
+            }
+            401 => Err(IdentityError::LoginRequired),
+            403 => Err(IdentityError::AccessChanged),
+            429 => Err(IdentityError::SlowDown),
+            _ => Err(unavailable(format!("game renewal http {status}"))),
+        }
     }
 
     pub async fn authorize_verified(

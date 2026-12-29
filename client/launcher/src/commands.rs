@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::Arc;
 
@@ -154,6 +154,22 @@ fn now_unix_nanos() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or_default()
+}
+
+/// Called only on a user action, opening a session or running a game. No RPC
+/// waits on this request, and its failure never changes the active login.
+pub fn record_activity(state: &AppState) {
+    let Some(identity) = state.identity.clone().filter(|_| !DEMO) else {
+        return;
+    };
+    let Some(access) = state.auth.activity_access(Instant::now(), now_unix_nanos()) else {
+        return;
+    };
+    crate::runtime::get().spawn(async move {
+        if let Err(error) = identity.record_activity(&access).await {
+            tracing::debug!(%error, "активность лаунчера не подтверждена");
+        }
+    });
 }
 
 const TOKEN_REFRESH_LEAD: i64 = 60_000_000_000;
@@ -500,25 +516,39 @@ pub(crate) async fn restore_account(
         tracing::warn!("сервер не ответил на проверку машины, вход сохраняю: {e}");
     }
 
-    match state.core.refresh_session(&base, &access, &client).await {
+    // Universe validates its bound game credential at launch. Refreshing via
+    // Yggdrasil on every startup would rotate even a working pair.
+    let restored = if state.identity.is_some() {
+        Ok(laminara_core::account::GameSession {
+            uuid: account.uuid.clone(),
+            name: account.name.clone(),
+            access_token: access.clone(),
+            client_token: client.clone(),
+        })
+    } else {
+        state.core.refresh_session(&base, &access, &client).await
+    };
+    match restored {
         Ok(session) => {
             if session.uuid != account.uuid {
                 return Err("Сервер вернул другой аккаунт. Подтверди вход заново.".into());
             }
             tracing::info!("session restored for {}", session.name);
-            state
-                .auth
-                .store_game(
-                    &account.endpoint_id,
-                    &session.uuid,
-                    &session.access_token,
-                    &session.client_token,
-                )
-                .await
-                .map_err(|error| {
-                    tracing::warn!("restored game token save failed: {error}");
-                    "Не удалось сохранить игровой вход в хранилище системы".to_string()
-                })?;
+            if state.identity.is_none() {
+                state
+                    .auth
+                    .store_game(
+                        &account.endpoint_id,
+                        &session.uuid,
+                        &session.access_token,
+                        &session.client_token,
+                    )
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!("restored game token save failed: {error}");
+                        "Не удалось сохранить игровой вход в хранилище системы".to_string()
+                    })?;
+            }
             state
                 .core
                 .remember_account(laminara_core::config::SelectedAccount {
@@ -823,6 +853,50 @@ pub struct LaunchPlan {
     pub pack: Option<String>,
 }
 
+/// The caller holds the account operation lock and has refreshed launcher access.
+pub(crate) async fn game_for_launch(
+    state: &AppState,
+) -> Result<laminara_core::account::GameSession, Failure> {
+    let mut game = state.auth.game_session().ok_or(SIGN_IN_AGAIN)?;
+    let Some(identity) = &state.identity else {
+        return Ok(game);
+    };
+    let access = state
+        .auth
+        .access()
+        .filter(|token| !token.is_empty())
+        .ok_or(SIGN_IN_AGAIN)?;
+    let operation = state.auth.game_renewal_id(Instant::now());
+    let mut result = identity.renew_game(&access, &game, &operation).await;
+    if matches!(result, Err(IdentityError::Unavailable(_))) {
+        // The server might have committed the rotation before losing the response.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        result = identity.renew_game(&access, &game, &operation).await;
+    }
+    match result {
+        Ok(Some(token)) => {
+            let (endpoint, _, _) = state.auth.identity().ok_or(SIGN_IN_AGAIN)?;
+            game.access_token = token;
+            state.auth.store_game(&endpoint, &game.uuid, &game.access_token, &game.client_token)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "не удалось сохранить обновлённый игровой вход");
+                    Failure::retryable("Не удалось сохранить вход на устройстве. Повтори запуск.".into())
+                })?;
+        }
+        Ok(None) => {}
+        Err(IdentityError::LoginRequired) => return Err(SIGN_IN_AGAIN.into()),
+        Err(IdentityError::AccessChanged) => return Err(
+            "Игровой вход больше не действует. Выйди из UpdSpace ID на этом устройстве и войди снова.".into()
+        ),
+        Err(_) => {
+            return Err(Failure::retryable("Не удалось проверить игровой вход. Повтори запуск.".into()));
+        }
+    }
+    state.auth.finish_game_renewal(&game);
+    Ok(game)
+}
+
 pub async fn launch(
     state: &Arc<AppState>,
     profile: String,
@@ -833,10 +907,9 @@ pub async fn launch(
     if running.is_some() {
         return Err("Игра уже запущена".into());
     }
-    let game = state
-        .auth
-        .game_session()
-        .ok_or("Сессия истекла. Подтверди вход заново")?;
+    if !state.auth.status().signed_in {
+        return Err(SIGN_IN_AGAIN.into());
+    }
     let authlib = state.authlib_jar.clone();
 
     renew_for_request(state)
@@ -896,6 +969,7 @@ pub async fn launch(
     renew_for_request(state)
         .await
         .map_err(|e| player_error("renew before a start", e))?;
+    let game = game_for_launch(state).await?;
     crate::service::authorize(state, &profile).await?;
     tracing::info!("launching {profile}");
 

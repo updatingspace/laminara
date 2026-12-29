@@ -569,6 +569,8 @@ mod tests {
             authlib_jar: Default::default(),
             album: None,
             album_fault: None,
+            #[cfg(feature = "demo")]
+            demo: crate::universe::mock::Service::start(),
         }
     }
 
@@ -590,6 +592,108 @@ mod tests {
                 client_token: "client".into(),
             },
         })
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn activity_is_rate_limited_per_login_and_an_outage_never_signs_out() {
+        use std::time::{Duration, Instant};
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let url = crate::universe::mock::session_api(move |path, headers, body| {
+            assert_eq!(path, "/v1/session/activity");
+            assert_eq!(headers["authorization"], "Bearer old");
+            assert!(body.is_empty());
+            sent.send(()).unwrap();
+            (503, vec![])
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir, &url);
+        let generation = signed_in(&state, i64::MAX);
+        let start = Instant::now();
+        commands::record_activity(&state);
+        commands::record_activity(&state);
+        tokio::time::timeout(Duration::from_secs(3), seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            state
+                .auth
+                .activity_access(start + Duration::from_secs(299), 1)
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .auth
+                .activity_access(start + Duration::from_secs(301), 1)
+                .as_deref(),
+            Some("old")
+        );
+        assert_eq!(generation, state.auth.generation());
+        assert_eq!(pass(&state).await.unwrap().1, "old");
+        assert!(seen.try_recv().is_err());
+        signed_in(&state, 0);
+        assert!(state.auth.activity_access(start, 1).is_none());
+        signed_in(&state, i64::MAX);
+        assert!(state.auth.activity_access(start, 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn game_pair_rotates_only_on_expiry_and_reuses_the_retry_id_after_an_outage() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let collected = keys.clone();
+        let url = crate::universe::mock::session_api(move |path, headers, body| {
+            assert_eq!(path, "/v1/session/game-renew");
+            assert_eq!(headers["authorization"], "Bearer old");
+            let key = uuid::Uuid::parse_str(&headers["idempotency-key"]).unwrap();
+            assert_eq!(key.get_version_num(), 4);
+            assert_eq!(key.to_string(), headers["idempotency-key"]);
+            let mut keys = collected.lock().unwrap();
+            keys.push(key);
+            let expected = if keys.len() <= 4 { "game" } else { "rotated" };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "access_token": expected, "client_token": "client"
+                })
+            );
+            match keys.len() {
+                1 => (204, vec![]),
+                2 | 3 => (503, vec![]),
+                4 => (200, serde_json::json!({
+                    "access_token": "rotated", "client_token": "client", "expires_at_unix_ms": i64::MAX
+                }).to_string().into_bytes()),
+                5 => (403, vec![]),
+                _ => (404, vec![]),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir, &url);
+        signed_in(&state, i64::MAX);
+        let attempt = || commands::game_for_launch(&state);
+        assert_eq!(attempt().await.ok().unwrap().access_token, "game");
+        assert!(attempt().await.unwrap_err().retry);
+        assert_eq!(state.auth.game_session().unwrap().access_token, "game");
+        assert_eq!(attempt().await.ok().unwrap().access_token, "rotated");
+        assert_eq!(state.auth.game_session().unwrap().access_token, "rotated");
+        assert_eq!(
+            state.auth.load_game("main", "id").await.unwrap(),
+            ("rotated".into(), "client".into())
+        );
+        assert!(!attempt().await.unwrap_err().retry);
+        assert!(attempt().await.unwrap_err().retry);
+        let keys = keys.lock().unwrap();
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys[1], keys[2]);
+        assert_eq!(keys[2], keys[3]);
+        assert_ne!(keys[3], keys[4]);
+        let later = Instant::now() + Duration::from_secs(121);
+        assert_ne!(
+            keys.last().unwrap().to_string(),
+            state.auth.game_renewal_id(later)
+        );
     }
 
     #[tokio::test]

@@ -111,6 +111,22 @@ fn serve(answer: impl Fn(Request) -> Reply + Send + Sync + 'static) -> String {
     address
 }
 
+/// Scripted session API for launcher tests using a real loopback connection.
+#[cfg(test)]
+pub fn session_api(
+    answer: impl Fn(&str, &HashMap<String, String>, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static,
+) -> String {
+    serve(move |request| {
+        assert_eq!(request.method, "POST");
+        let (status, body) = answer(&request.path, &request.headers, &request.body);
+        Reply {
+            status,
+            kind: "application/json",
+            body,
+        }
+    })
+}
+
 /// Static files, for the album.
 #[cfg(test)]
 pub struct Files {
