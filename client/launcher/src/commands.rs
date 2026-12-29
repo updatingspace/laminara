@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 use laminara_core::CoreError;
 use laminara_core::features::FeatureSelection;
 use laminara_core::gamelog::GameLine;
-use laminara_core::identity::IssuedSession;
+use laminara_core::identity::{
+    DeviceSession, IdentityClient, IdentityError, IssuedSession, LoginIntent,
+};
 use laminara_core::launch::{JoinTarget, LAUNCH_PROFILE_NAME};
 use laminara_core::proto::core::v1::FeatureModel;
 use laminara_core::slp;
@@ -274,17 +276,57 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
     });
 }
 
+pub async fn begin_login(
+    state: &AppState,
+    identity: &IdentityClient,
+    intent: LoginIntent,
+) -> Result<DeviceSession, IdentityError> {
+    let id = state.core.installation_id().map_err(|error| {
+        tracing::warn!(%error, "не удалось прочитать идентификатор установки");
+        IdentityError::Unavailable("installation identifier unavailable".into())
+    })?;
+    if intent == LoginIntent::SignIn {
+        return identity.begin_on_installation(&id, None).await;
+    }
+    // Keep the bearer valid until the server has bound this request.
+    let _operation = state.auth.operation.lock().await;
+    renew_for_request(state)
+        .await
+        .map_err(|error| match error {
+            CoreError::App { code, .. } if code == "unauthenticated" => {
+                IdentityError::LoginRequired
+            }
+            _ => IdentityError::Unavailable("refresh unavailable".into()),
+        })?;
+    let access = state.auth.access().ok_or(IdentityError::LoginRequired)?;
+    identity.begin_on_installation(&id, Some(&access)).await
+}
+
 /// Takes the session the identity service issued after the browser confirmation.
 /// The previous login stays active until every step has succeeded.
-pub async fn adopt_session(state: &Arc<AppState>, issued: IssuedSession) -> Result<(), String> {
+pub async fn adopt_session(
+    state: &Arc<AppState>,
+    issued: IssuedSession,
+    intent: LoginIntent,
+) -> Result<(), String> {
     let _operation = state.auth.operation.lock().await;
     crate::accounts::require_idle(state).await?;
     let uuid = issued.account.uuid.clone();
     let name = issued.account.nickname.clone();
-    crate::accounts::check_capacity(
-        &crate::accounts::policy(),
+    let active = state.auth.identity();
+    let selected = state.core.config().selected_account.clone();
+    if let Some((_, current, _)) = &active
+        && selected
+            .as_ref()
+            .is_none_or(|account| &account.uuid != current)
+    {
+        return Err("Текущий персонаж изменился. Повтори вход.".into());
+    }
+    crate::accounts::validate_login(
+        selected.as_ref().filter(|_| active.is_some()),
         &state.core.saved_accounts(),
-        &uuid,
+        &issued.account,
+        intent,
     )?;
     let endpoint_id = state
         .core
@@ -316,6 +358,7 @@ pub async fn adopt_session(state: &Arc<AppState>, issued: IssuedSession) -> Resu
     state
         .core
         .remember_account(laminara_core::config::SelectedAccount {
+            owner_id: issued.account.owner_id.clone(),
             endpoint_id: endpoint_id.clone(),
             uuid: uuid.clone(),
             name: name.clone(),
@@ -479,6 +522,7 @@ pub(crate) async fn restore_account(
             state
                 .core
                 .remember_account(laminara_core::config::SelectedAccount {
+                    owner_id: account.owner_id.clone(),
                     endpoint_id: account.endpoint_id.clone(),
                     uuid: session.uuid.clone(),
                     name: session.name.clone(),

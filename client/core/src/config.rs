@@ -18,6 +18,9 @@ pub struct SelectedAccount {
     pub endpoint_id: String,
     pub uuid: String,
     pub name: String,
+    /// Old installations did not associate a character with an UpdSpace ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -63,6 +66,16 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// Old versions kept only selectedAccount. Preserve that selection and
+    /// dormant endpoints on disk without making them available in the menu.
+    pub fn retain_selection(&mut self) {
+        if let Some(selected) = &self.selected_account {
+            self.saved_accounts
+                .retain(|saved| saved.uuid != selected.uuid);
+            self.saved_accounts.push(selected.clone());
+        }
+    }
+
     pub fn accounts(&self) -> Vec<SelectedAccount> {
         let mut accounts = Vec::new();
         for account in self
@@ -161,5 +174,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.accounts().len(), 2);
         assert_eq!(cfg.accounts()[0].name, "NewName");
+        let mut saved = cfg.clone();
+        saved.retain_selection();
+        assert_eq!(saved.accounts(), cfg.accounts());
+        assert!(saved.saved_accounts.len() > saved.accounts().len());
     }
 }

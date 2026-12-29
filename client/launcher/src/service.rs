@@ -486,8 +486,22 @@ pub async fn save_skin(
     }
 }
 
-/// Ends one login on this device. The portal session and other accounts stay.
-pub async fn sign_out(state: &Arc<AppState>, uuid: String) -> Result<(), String> {
+/// Sign out of this UpdSpace ID on this device only. Keep the active character
+/// until last so a failed local write does not strand a partially signed-out UI.
+pub async fn sign_out(state: &Arc<AppState>) -> Result<(), String> {
+    let active = state.auth.status().uuid.ok_or("Вход уже завершён")?;
+    let mut characters = accounts::visible(state);
+    if !characters.iter().any(|character| character.uuid == active) {
+        return Err("Не удалось определить текущего персонажа".into());
+    }
+    characters.sort_by_key(|character| character.uuid == active);
+    for character in characters {
+        sign_out_character(state, character.uuid).await?;
+    }
+    Ok(())
+}
+
+async fn sign_out_character(state: &Arc<AppState>, uuid: String) -> Result<(), String> {
     let current = state
         .auth
         .identity()
@@ -511,9 +525,7 @@ pub async fn sign_out(state: &Arc<AppState>, uuid: String) -> Result<(), String>
 async fn stored_access(state: &AppState, uuid: &str) -> Option<String> {
     state.identity.as_ref()?;
     let _operation = state.auth.operation.lock().await;
-    let account = state
-        .core
-        .saved_accounts()
+    let account = accounts::visible(state)
         .into_iter()
         .find(|account| account.uuid == uuid)?;
     let refresh = state.auth.load_refresh(&account.endpoint_id, uuid).await?;
@@ -531,11 +543,110 @@ async fn stored_access(state: &AppState, uuid: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn test_state(dir: &tempfile::TempDir, url: &str) -> AppState {
+        use laminara_core::{Core, paths::LaminaraPaths};
+
+        let config = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "endpoints": [{"id":"main", "baseUrl":url}],
+            "serverPublicKeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "installDir": dir.path().join("game")
+        })).unwrap();
+        let paths = LaminaraPaths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+        };
+        AppState {
+            core: Core::new(paths, config).unwrap(),
+            identity: Some(IdentityClient::new(url).unwrap()),
+            auth: Default::default(),
+            sync_job: Default::default(),
+            sync_jobs_started: Default::default(),
+            game: Default::default(),
+            game_log: Default::default(),
+            face: Default::default(),
+            log_dir: dir.path().into(),
+            data_dir: dir.path().into(),
+            authlib_jar: Default::default(),
+            album: None,
+            album_fault: None,
+        }
+    }
+
+    fn signed_in(state: &AppState, expiry: i64) -> u64 {
+        use crate::auth::Session;
+        use laminara_core::{account::GameSession, state::Account};
+        state.auth.set_session(Session {
+            account: Account {
+                uuid: "id".into(),
+                name: "Player".into(),
+                endpoint_id: "main".into(),
+            },
+            access: zeroize::Zeroizing::new("old".into()),
+            access_expires_unix_nanos: expiry,
+            game: GameSession {
+                uuid: "id".into(),
+                name: "Player".into(),
+                access_token: "game".into(),
+                client_token: "client".into(),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn signing_out_clears_only_the_current_id_and_never_switches_to_a_legacy_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(&dir, "http://127.0.0.1:1");
+        state.identity = None;
+        let state = Arc::new(state);
+        let owner = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        for (uuid, owner_id) in [
+            ("old", None),
+            ("foreign", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
+            ("second", owner),
+            ("id", owner),
+        ] {
+            state
+                .core
+                .remember_account(laminara_core::config::SelectedAccount {
+                    uuid: uuid.into(),
+                    name: uuid.into(),
+                    endpoint_id: "main".into(),
+                    owner_id: owner_id.map(str::to_owned),
+                })
+                .unwrap();
+            state.auth.store_refresh("main", uuid, uuid).await.unwrap();
+        }
+        signed_in(&state, i64::MAX);
+        assert_eq!(accounts::visible(&state).len(), 2);
+        assert!(
+            accounts::switch_account(&state, "foreign".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            accounts::remove_account(&state, "old".into())
+                .await
+                .is_err()
+        );
+        sign_out(&state).await.unwrap();
+        assert!(accounts::visible(&state).is_empty());
+        assert!(!commands::restore_session(&state).await.unwrap().signed_in);
+        assert!(state.core.config().selected_account.is_none());
+        assert_eq!(state.core.saved_accounts().len(), 2);
+        for id in ["old", "foreign"] {
+            assert_eq!(
+                state.auth.load_refresh("main", id).await.as_deref(),
+                Some(id)
+            );
+        }
+        for id in ["id", "second"] {
+            assert!(state.auth.load_refresh("main", id).await.is_none());
+        }
+    }
+
     #[cfg(not(feature = "demo"))]
     #[tokio::test]
     async fn an_open_launcher_recovers_after_a_refresh_outage() {
-        use crate::auth::Session;
-        use laminara_core::{Core, account::GameSession, paths::LaminaraPaths, state::Account};
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -584,50 +695,13 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let config = serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "endpoints": [{"id":"main", "baseUrl":url}],
-            "serverPublicKeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-            "installDir": dir.path().join("game")
-        })).unwrap();
-        let paths = LaminaraPaths {
-            config_dir: dir.path().join("config"),
-            data_dir: dir.path().join("data"),
-        };
-        let state = AppState {
-            core: Core::new(paths, config).unwrap(),
-            identity: Some(IdentityClient::new(&url).unwrap()),
-            auth: Default::default(),
-            sync_job: Default::default(),
-            sync_jobs_started: Default::default(),
-            game: Default::default(),
-            game_log: Default::default(),
-            face: Default::default(),
-            log_dir: dir.path().into(),
-            data_dir: dir.path().into(),
-            authlib_jar: Default::default(),
-            album: None,
-            album_fault: None,
-        };
+        let state = test_state(&dir, &url);
         state.auth.store_refresh("main", "id", "one").await.unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos() as i64;
-        let generation = state.auth.set_session(Session {
-            account: Account {
-                uuid: "id".into(),
-                name: "Player".into(),
-                endpoint_id: "main".into(),
-            },
-            access: zeroize::Zeroizing::new("old".into()),
-            access_expires_unix_nanos: now + 30_000_000_000,
-            game: GameSession {
-                uuid: "id".into(),
-                name: "Player".into(),
-                access_token: "game".into(),
-                client_token: "client".into(),
-            },
-        });
+        let generation = signed_in(&state, now + 30_000_000_000);
         let during_grace = pass(&state).await.map(|(_, access)| access);
         state.auth.update_access("old".into(), 0);
         let expired = pass(&state).await.map(|(_, access)| access);

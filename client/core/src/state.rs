@@ -268,12 +268,37 @@ impl Core {
         self.config().accounts()
     }
 
+    /// Independent of the machine key, game client token and release telemetry.
+    pub fn installation_id(&self) -> Result<String, CoreError> {
+        use std::io::{ErrorKind, Write};
+        let path = self.paths.config_dir.join("universe-installation-id");
+        let read = || -> Result<String, CoreError> {
+            let id = std::fs::read_to_string(&path)?;
+            if !crate::identity::valid_opaque_id(&id) {
+                return Err(CoreError::Config("invalid installation identifier".into()));
+            }
+            Ok(id)
+        };
+        if path.try_exists()? {
+            return read();
+        }
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        let mut draft = tempfile::NamedTempFile::new_in(&self.paths.config_dir)?;
+        draft.write_all(id.as_bytes())?;
+        draft.as_file().sync_all()?;
+        match draft.persist_noclobber(&path) {
+            Ok(_) => Ok(id),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => read(),
+            Err(error) => Err(error.error.into()),
+        }
+    }
+
     pub fn remember_account(
         &self,
         account: crate::config::SelectedAccount,
     ) -> Result<(), CoreError> {
         let mut next = ClientConfig::clone(&self.config.load());
-        next.saved_accounts = next.accounts();
+        next.retain_selection();
         next.saved_accounts
             .retain(|saved| saved.uuid != account.uuid);
         next.saved_accounts.push(account.clone());
@@ -286,7 +311,7 @@ impl Core {
 
     pub fn forget_account(&self, uuid: &str) -> Result<(), CoreError> {
         let mut next = ClientConfig::clone(&self.config.load());
-        next.saved_accounts = next.accounts();
+        next.retain_selection();
         next.saved_accounts.retain(|saved| saved.uuid != uuid);
         if next
             .selected_account
@@ -952,6 +977,22 @@ mod tests {
     }
 
     #[test]
+    fn installation_id_is_private_to_the_install_and_outlives_restarts() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let core = test_core(first.path());
+        let id = core.installation_id().unwrap();
+        assert!(crate::identity::valid_opaque_id(&id));
+        assert_ne!(id, core.client_token);
+        assert_eq!(id, test_core(first.path()).installation_id().unwrap());
+        assert_ne!(id, test_core(second.path()).installation_id().unwrap());
+        let file = core.paths.config_dir.join("universe-installation-id");
+        std::fs::write(&file, "broken").unwrap();
+        assert!(core.installation_id().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken");
+    }
+
+    #[test]
     fn saved_accounts_survive_restart_and_forgetting_preserves_other_accounts() {
         let tmp = tempfile::tempdir().unwrap();
         let core = test_core(tmp.path());
@@ -961,6 +1002,7 @@ mod tests {
         }])
         .unwrap();
         let account = |uuid: &str| crate::config::SelectedAccount {
+            owner_id: None,
             endpoint_id: "main".into(),
             uuid: uuid.into(),
             name: uuid.into(),
@@ -989,6 +1031,7 @@ mod tests {
         let core = test_core(tmp.path());
         std::fs::create_dir_all(core.paths.config_file()).unwrap();
         let result = core.remember_account(crate::config::SelectedAccount {
+            owner_id: None,
             endpoint_id: "main".into(),
             uuid: "alice".into(),
             name: "Alice".into(),

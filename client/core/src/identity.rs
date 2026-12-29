@@ -72,6 +72,15 @@ fn default_interval() -> u64 {
 pub struct IssuedAccount {
     pub uuid: String,
     pub nickname: String,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+}
+
+pub fn valid_opaque_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Deserialize)]
@@ -330,11 +339,48 @@ impl IdentityClient {
     }
 
     pub async fn begin(&self, intent: LoginIntent) -> Result<DeviceSession> {
-        let request = self
+        self.begin_request(intent, None, None).await
+    }
+
+    /// A character may only be added to an already authenticated installation.
+    pub async fn begin_on_installation(
+        &self,
+        installation_id: &str,
+        active_access: Option<&str>,
+    ) -> Result<DeviceSession> {
+        if !valid_opaque_id(installation_id) {
+            return Err(unavailable("invalid installation identifier"));
+        }
+        let intent = match active_access {
+            Some("") => return Err(IdentityError::LoginRequired),
+            Some(_) => LoginIntent::AddAccount,
+            None => LoginIntent::SignIn,
+        };
+        self.begin_request(intent, Some(installation_id), active_access)
+            .await
+    }
+
+    async fn begin_request(
+        &self,
+        intent: LoginIntent,
+        installation_id: Option<&str>,
+        active_access: Option<&str>,
+    ) -> Result<DeviceSession> {
+        let mut body = serde_json::json!({ "intent": intent });
+        if let Some(id) = installation_id {
+            body["installation_id"] = id.into();
+        }
+        let mut request = self
             .http
             .post(self.endpoint(&["v1", "device-sessions"]))
-            .json(&serde_json::json!({ "intent": intent }));
+            .json(&body);
+        if let Some(access) = active_access {
+            request = request.bearer_auth(access);
+        }
         let mut session: DeviceSession = match self.json(request).await {
+            Err(IdentityError::LoginRequired) if active_access.is_some() => {
+                return Err(IdentityError::LoginRequired);
+            }
             Err(IdentityError::AccessChanged | IdentityError::LoginRequired) => {
                 return Err(unavailable("device sessions are not served here"));
             }

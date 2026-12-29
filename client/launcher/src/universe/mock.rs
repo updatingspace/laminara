@@ -377,6 +377,7 @@ fn answer(world: &mut World, address: &str, request: Request) -> Reply {
                     world.sessions.insert(token.clone(), person);
                     Reply::json(json!({"status": "approved", "session": {
                         "account": {
+                            "owner_id": "11111111111111111111111111111111",
                             "uuid": format!("00000000-0000-3000-8000-00000000000{person}"),
                             "nickname": nickname(person),
                         },
@@ -546,6 +547,66 @@ mod tests {
     use laminara_core::identity::{
         DeviceResult, IdentityClient, IdentityError, LoginIntent, SkinOrigin,
     };
+
+    #[tokio::test]
+    async fn only_add_character_sends_bearer_and_legacy_requests_still_work() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let capture = received.clone();
+        let address = serve(move |request| {
+            assert_eq!(request.path, "/v1/device-sessions");
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let bearer = request.headers.get("authorization").cloned();
+            lock(&capture).push((body, bearer));
+            Reply::empty(401)
+        });
+        let client = IdentityClient::new(&address).unwrap();
+        assert!(client.begin(LoginIntent::SignIn).await.is_err());
+        assert!(client.begin_on_installation(ID, None).await.is_err());
+        assert!(matches!(
+            client.begin_on_installation(ID, Some("current")).await,
+            Err(IdentityError::LoginRequired)
+        ));
+        assert!(client.begin_on_installation("bad", None).await.is_err());
+        assert!(client.begin_on_installation(ID, Some("")).await.is_err());
+        assert_eq!(
+            *lock(&received),
+            vec![
+                (json!({"intent": "sign_in"}), None),
+                (json!({"intent": "sign_in", "installation_id": ID}), None),
+                (
+                    json!({"intent": "add_account", "installation_id": ID}),
+                    Some("Bearer current".into())
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn add_character_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            IdentityClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = destination.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read(&stream).is_some());
+            write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/receive\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        assert!(
+            client
+                .begin_on_installation("0123456789abcdef0123456789abcdef", Some("current"))
+                .await
+                .is_err()
+        );
+        server.join().unwrap();
+        destination.set_nonblocking(true).unwrap();
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     async fn sign_in(service: &Service, client: &IdentityClient, person: usize) -> String {
         let attempt = client.begin(LoginIntent::SignIn).await.unwrap();

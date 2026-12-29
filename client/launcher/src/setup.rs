@@ -185,6 +185,7 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
                 .iter()
                 .any(|endpoint| endpoint.id == account.endpoint_id)
         {
+            config.retain_selection();
             config.selected_account = None;
         }
         config.endpoints = endpoints;

@@ -183,6 +183,7 @@ struct Draft {
 
 #[derive(Clone)]
 enum Act {
+    SignOut,
     Play,
     KeepPreset(String),
     OpenSettings,
@@ -200,6 +201,7 @@ struct State {
     page: Page,
     /// Where to return after adding an account.
     returning: Option<Page>,
+    confirming: bool,
     projects: Vec<Project>,
     trouble: Option<String>,
     signed_out: bool,
@@ -281,6 +283,7 @@ impl Universe {
             state: RefCell::new(State {
                 page: Page::Welcome,
                 returning: None,
+                confirming: false,
                 projects: Vec::new(),
                 trouble: None,
                 signed_out: true,
@@ -449,9 +452,14 @@ impl App {
         on!(on_choose_account, |app, handle, place| app.spawn(
             move |app| async move { app.choose_account(handle.into(), place).await }
         ));
-        on!(on_sign_out, |app, handle| app.spawn(
-            move |app| async move { app.sign_out(handle.into()).await }
-        ));
+        on!(on_sign_out, |app| {
+            app.close_accounts();
+            app.ask(
+                "Выйти из UpdSpace ID?",
+                "На этом устройстве завершится вход для всех подтверждённых персонажей этого ID. Персонажи и прогресс на сервере сохранятся.",
+                vec![("Выйти".into(), Act::SignOut)],
+            );
+        });
         on!(on_add_account, |app| app.add_account());
 
         on!(on_begin_login, |app, qr| app
@@ -644,6 +652,7 @@ impl App {
             state.projects.clear();
             state.trouble = None;
             state.accounts_open = false;
+            state.faces.clear();
             state.login = None;
             state.login_notice = notice.into();
             state.player = Player::unknown(false);
@@ -778,48 +787,20 @@ impl App {
         self.end_account_operation();
     }
 
-    async fn sign_out(self: &Rc<Self>, uuid: String) {
+    async fn sign_out(self: &Rc<Self>) {
         if !self.begin_account_operation() {
             return;
         }
         self.render();
-        let active = self
-            .model
-            .borrow()
-            .account
-            .as_ref()
-            .is_some_and(|account| account.uuid == uuid);
         let state = self.state.clone();
-        let target = uuid.clone();
-        let left = on_core(async move { service::sign_out(&state, target).await }).await;
+        let left = on_core(async move { service::sign_out(&state).await }).await;
         if let Err(message) = left {
             self.close_accounts();
             self.ask("Выйти не получилось", &message, vec![]);
             self.end_account_operation();
             return;
         }
-        self.universe.state.borrow_mut().faces.remove(&uuid);
-        if active {
-            let page = self.universe.state.borrow().page;
-            // The remaining logins in turn, until one of them answers.
-            let mut trouble = String::new();
-            let mut entered = false;
-            for next in self.state.core.saved_accounts() {
-                let state = self.state.clone();
-                let target = next.uuid.clone();
-                match on_core(async move { accounts::switch_account(&state, target).await }).await {
-                    Ok(_) => {
-                        self.enter(page, None).await;
-                        entered = true;
-                        break;
-                    }
-                    Err(message) => trouble = message,
-                }
-            }
-            if !entered {
-                self.greet(&trouble);
-            }
-        }
+        self.greet("");
         self.end_account_operation();
     }
 
@@ -828,6 +809,7 @@ impl App {
             let mut state = self.universe.state.borrow_mut();
             state.accounts_open = false;
             state.returning = Some(state.page);
+            state.confirming = state.signed_out || accounts::needs_confirmation(&self.state);
             state.page = Page::Welcome;
             state.login_notice.clear();
         }
@@ -899,7 +881,7 @@ impl App {
                 page: String::new(),
                 qr,
             });
-            let intent = if state.returning.is_some() {
+            let intent = if state.returning.is_some() && !state.confirming {
                 LoginIntent::AddAccount
             } else {
                 LoginIntent::SignIn
@@ -913,7 +895,8 @@ impl App {
         };
         let begun = {
             let identity = identity.clone();
-            on_core(async move { identity.begin(intent).await }).await
+            let state = self.state.clone();
+            on_core(async move { commands::begin_login(&state, &identity, intent).await }).await
         };
         let current = |app: &App| {
             app.universe
@@ -925,6 +908,13 @@ impl App {
         };
         let session = match begun {
             Ok(session) => session,
+            Err(IdentityError::LoginRequired) if intent == LoginIntent::AddAccount => {
+                if current(self) {
+                    self.universe.state.borrow_mut().confirming = true;
+                    self.end_login("Подтверди вход на этом устройстве, затем добавь персонажа.");
+                }
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "запрос на вход не создан");
                 if current(self) {
@@ -993,11 +983,15 @@ impl App {
                     return;
                 }
                 Ok(DeviceResult::Approved { session }) => {
-                    self.complete_login(*session).await;
+                    self.complete_login(*session, intent).await;
                     return;
                 }
                 Err(IdentityError::SlowDown) => {
                     pause = (pause + Duration::from_secs(5)).min(Duration::from_secs(30));
+                }
+                Err(IdentityError::Conflict) => {
+                    self.end_login("Подтверди текущий UpdSpace ID в браузере. Для смены ID сначала выйди из лаунчера.");
+                    return;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "состояние входа не получено");
@@ -1008,18 +1002,20 @@ impl App {
         }
     }
 
-    async fn complete_login(self: &Rc<Self>, session: laminara_core::identity::IssuedSession) {
-        // A login that has ended is confirmed again with the very same account.
-        let (returning, ended) = {
-            let state = self.universe.state.borrow();
-            (state.returning, state.signed_out)
-        };
+    async fn complete_login(
+        self: &Rc<Self>,
+        session: laminara_core::identity::IssuedSession,
+        intent: LoginIntent,
+    ) {
+        let returning = self.universe.state.borrow().returning;
         let same = self
             .model
             .borrow()
             .account
             .as_ref()
-            .filter(|account| returning.is_some() && !ended && account.uuid == session.account.uuid)
+            .filter(|account| {
+                intent == LoginIntent::AddAccount && account.uuid == session.account.uuid
+            })
             .map(|account| account.name.clone());
         if let Some(name) = same {
             if let Some(identity) = self.state.identity.clone() {
@@ -1028,7 +1024,7 @@ impl App {
             }
             self.drop_attempt();
             self.universe.state.borrow_mut().login_notice =
-                format!("Аккаунт {name} уже выбран. Подтверди вход с другим профилем.");
+                format!("Персонаж {name} уже выбран. Выбери другого персонажа этого UpdSpace ID.");
             self.render();
             return;
         }
@@ -1040,7 +1036,7 @@ impl App {
         let state = self.state.clone();
         let adopted = on_core(async move {
             let access = session.launcher.access.clone();
-            let adopted = commands::adopt_session(&state, session).await;
+            let adopted = commands::adopt_session(&state, session, intent).await;
             if adopted.is_err()
                 && let Some(identity) = &state.identity
                 && let Err(error) = identity.revoke(&access).await
@@ -2137,6 +2133,7 @@ impl App {
         self.render();
         self.window.invoke_refocus();
         match act {
+            Some(Act::SignOut) => self.spawn(|app| async move { app.sign_out().await }),
             Some(Act::Play) => self.spawn(|app| async move { app.depart(true).await }),
             Some(Act::KeepPreset(project)) => {
                 if self.model.borrow().selected.as_ref() != Some(&project) {
@@ -2178,7 +2175,7 @@ impl App {
 
         // Accounts: the current one first.
         let current = model.account.as_ref().map(|account| account.uuid.clone());
-        let mut people: Vec<_> = self.state.core.saved_accounts();
+        let mut people = accounts::visible(&self.state);
         people.sort_by_key(|account| Some(&account.uuid) != current.as_ref());
         for account in &people {
             if !state.faces.contains_key(&account.uuid) {
@@ -2201,6 +2198,9 @@ impl App {
         if let Some(person) = people.first().filter(|person| person.current) {
             shown.set_nickname(person.name.clone());
             shown.set_face(person.face.clone());
+        } else {
+            shown.set_nickname("".into());
+            shown.set_face(Image::default());
         }
         if shown.get_people().iter().ne(people.iter().cloned()) {
             shown.set_people(list(people));
@@ -2214,7 +2214,7 @@ impl App {
             LoginStep::Intro
         });
         shown.set_login_adding(state.returning.is_some());
-        shown.set_login_renewing(state.returning.is_some() && state.signed_out);
+        shown.set_login_renewing(state.returning.is_some() && state.confirming);
         shown.set_login_qr(
             state
                 .login

@@ -107,11 +107,11 @@ component PersonRow inherits Rectangle {
     background: root.person.current ? #ffda9112 : transparent;
     select := Press {
         x: 0;
-        width: parent.width - 47px;
+        width: parent.width;
         height: parent.height;
         border-radius: 13px;
         ring-gap: -3px;
-        label: root.person.current ? root.person.name + ", текущий аккаунт" : "Перейти в аккаунт " + root.person.name;
+        label: root.person.current ? root.person.name + ", текущий персонаж" : "Выбрать персонажа " + root.person.name;
         enabled: !Store.busy;
         background: self.hover ? #ffda910d : transparent;
         clicked => {
@@ -132,34 +132,17 @@ component PersonRow inherits Rectangle {
             time: Universe.still || !root.person.current ? 0ms : 240ms;
         }
     }
-    leave := Press {
-        x: parent.width - 47px;
-        width: 44px;
-        height: 44px;
-        border-radius: 13px;
-        ring-gap: -3px;
-        label: "Выйти из аккаунта " + root.person.name;
-        enabled: !Store.busy;
-        background: self.hover ? #ff927817 : transparent;
-        clicked => {
-            Universe.sign-out(root.person.handle);
-        }
-        Glyph {
-            source: @image-url("icons/exit.svg");
-            colorize: leave.hover ? #ffad98 : #b9b4c6;
-        }
-    }
 }
 
 component AccountMenu inherits Rectangle {
-    property <length> full: 9px + 44px + Universe.people.length * 51px + 7px + 53px + 9px;
+    property <length> full: 9px + 44px + Universe.people.length * 51px + 7px + 53px + 48px + 9px;
     property <float> shown: Universe.still ? 1 : 0;
     property <length> opened: Universe.still ? root.full : 60px;
     height: root.full;
     animate shown { duration: 240ms; easing: Paint.settle; }
     animate opened { duration: 220ms; easing: Paint.settle; }
     accessible-role: groupbox;
-    accessible-label: "Аккаунты";
+    accessible-label: "Персонажи";
     init => {
         root.shown = 1;
         root.opened = root.full;
@@ -182,7 +165,7 @@ component AccountMenu inherits Rectangle {
             x: 14px;
             y: 9px - 20px * (1 - root.shown);
             height: 44px;
-            text: "Аккаунты";
+            text: "Персонажи";
             font-weight: 640;
             tracking: -0.02;
             opacity: root.shown;
@@ -201,8 +184,9 @@ component AccountMenu inherits Rectangle {
             height: 53px;
             border-radius: 13px;
             ring-gap: -3px;
-            label: "Добавить аккаунт";
-            enabled: !Store.busy;
+            label: Universe.people.length >= 3 ? "3 из 3 персонажей" : "Добавить персонажа";
+            enabled: !Store.busy && Universe.people.length < 3;
+            opacity: self.enabled ? 1 : 0.6;
             background: self.hover ? Paint.surface : transparent;
             clicked => {
                 Universe.add-account();
@@ -219,10 +203,33 @@ component AccountMenu inherits Rectangle {
             }
             Words {
                 x: 43px;
-                text: "Добавить аккаунт";
+                text: add.label;
                 font-size: 15px;
                 font-weight: 590;
                 color: add.hover ? Paint.teal : #eee9f4;
+            }
+        }
+        leave := Press {
+            x: 9px;
+            y: add.y + add.height;
+            width: parent.width - 18px;
+            height: 48px;
+            border-radius: 13px;
+            ring-gap: -3px;
+            label: "Выйти из UpdSpace ID";
+            enabled: !Store.busy;
+            background: self.hover ? #ff927817 : transparent;
+            clicked => { Universe.sign-out(); }
+            Glyph {
+                x: 8px;
+                source: @image-url("icons/exit.svg");
+                colorize: leave.hover ? #ffad98 : #b9b4c6;
+            }
+            Words {
+                x: 43px;
+                text: leave.label;
+                font-size: 15px;
+                color: leave.hover ? #ffad98 : Paint.dim;
             }
         }
     }
@@ -233,7 +240,7 @@ component AccountMenu inherits Rectangle {
         height: 44px;
         border-radius: 22px;
         ring-gap: -4px;
-        label: "Закрыть список аккаунтов";
+        label: "Закрыть список персонажей";
         clicked => {
             Universe.close-accounts();
         }
@@ -316,7 +323,7 @@ export component Header inherits Rectangle {
         border-radius: 22px;
         visible: Universe.page != Page.welcome && !Universe.accounts-open;
         enabled: self.visible;
-        label: "Сменить аккаунт";
+        label: "Сменить персонажа";
         background: root.home ? #0d0e186b : transparent;
         border-width: 1px;
         border-color: self.hover ? Paint.gold : root.home ? #ffffff33 : Paint.line;
@@ -354,6 +361,6 @@ export component AccountLayer inherits Rectangle {
     AccountMenu {
         x: Frame.width - Frame.margin - self.width;
         y: (Frame.header - 44px) / 2 - 8px;
-        width: root.widest + 52px;
+        width: max(270px, root.widest + 52px);
     }
 }

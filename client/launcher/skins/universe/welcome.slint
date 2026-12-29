@@ -69,11 +69,11 @@ export component WelcomePage inherits Rectangle {
         if Universe.login-step == LoginStep.intro && Universe.login-adding: VerticalLayout {
             spacing: 20px;
             Heading {
-                text: Universe.login-renewing ? "Подтверди вход" : "Добавить аккаунт";
+                text: Universe.login-renewing ? "Подтверди вход" : "Добавить персонажа";
             }
             Lead {
                 width: self.font-size * 22.2;
-                text: Universe.login-renewing ? "Сессия " + Universe.nickname + " закончилась. Войди ещё раз, настройки и миры на месте." : "Выбери другой профиль UpdSpace ID. Аккаунт " + Universe.nickname + " останется в лаунчере.";
+                text: Universe.login-renewing ? "Войди с тем же UpdSpace ID и выбери персонажа " + Universe.nickname + ". Настройки и миры сохранятся." : "Создай или выбери другого персонажа своего UpdSpace ID. Всего можно создать до трёх персонажей.";
             }
         }
         if Universe.login-step == LoginStep.intro: HorizontalLayout {
