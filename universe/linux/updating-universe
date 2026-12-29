@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Start Updating Universe as your desktop user." >&2
+    exit 1
+fi
+
+# The launcher updates itself by replacing its executable. Keep /usr read-only.
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/updating-universe/bin"
+app="$dir/UpdatingUniverse-linux"
+if [ ! -x "$app" ]; then
+    previous_umask=$(umask)
+    umask 077
+    mkdir -p "$dir"
+    tmp=$(mktemp "$dir/.launcher.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    install -m 700 /usr/lib/updating-universe/UpdatingUniverse-linux "$tmp"
+    # Concurrent first starts must not overwrite an installed update.
+    ln "$tmp" "$app" 2>/dev/null || test -x "$app"
+    rm -f "$tmp"
+    trap - EXIT
+    umask "$previous_umask"
+fi
+exec "$app" "$@"

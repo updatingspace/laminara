@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Updating Universe
+Comment=Launch Updating Universe
+Comment[ru]=Запустить Updating Universe
+Exec=updating-universe
+Icon=updating-universe
+Terminal=false
+Categories=Game;

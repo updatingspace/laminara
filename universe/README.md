@@ -45,3 +45,22 @@ hdiutil verify "dist/UpdatingUniverse-$platform.dmg"
 ```
 
 Сборка для Mac использует локальную подпись ad hoc. Она не заверена Apple. Изменённые клиенты для собственного сервера собирай с его адресом и открытым ключом. Файлы мира и мод Dusk распространяются отдельно от приложения.
+
+## Linux x86-64
+
+Пакеты 2.7.4 используют тот же ELF, что и канал stable. Для запуска нужна glibc 2.39 или новее. Debian 13 и Ubuntu 24.04 поддерживают эту версию. Оба пакета добавляют ярлык в меню приложений и команду `updating-universe`. Первый запуск устанавливает рабочую копию в `$XDG_DATA_HOME/updating-universe/bin` или `~/.local/share/updating-universe/bin`. Лаунчер обновляет её без root. Удаление системного пакета оставляет пользовательские файлы.
+
+### Debian и Ubuntu
+
+Из каталога `universe/linux` укажи проверенный бинарник релиза и каталог вывода. Понадобятся dpkg-deb и GNU coreutils.
+
+```sh
+./build-deb.sh ../../dist/UpdatingUniverse-linux ../../dist
+sudo apt install ../../dist/updating-universe_2.7.4-1_amd64.deb
+```
+
+### Arch Linux
+
+В каталоге `universe/linux` проверь PKGBUILD и выполни от обычного пользователя с установленным base-devel команду `makepkg -si`. Для сборки без загрузки помести бинарник релиза рядом с PKGBUILD под именем `UpdatingUniverse-linux-2.7.4`. Проверка SHA-256 обязательна в обоих случаях. Если пакет уже скачан с сайта, достаточно `sudo pacman -U ./updating-universe-bin-2.7.4-1-x86_64.pkg.tar.zst` из папки с файлом.
+
+При выпуске следующей версии обнови UNIVERSE_VERSION, pkgver, адрес объекта и контрольные суммы PKGBUILD. Сохрани файлы пакетов отдельно от исходного бинарника, чтобы не менять формат подписанных обновлений.

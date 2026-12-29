@@ -1,0 +1,29 @@
+pkgname=updating-universe-bin
+pkgver=2.7.4
+pkgrel=1
+pkgdesc='Updating Universe desktop launcher'
+arch=('x86_64')
+url='https://universe.updspace.com/download'
+license=('AGPL-3.0-only')
+depends=('glibc>=2.39' 'libgcc' 'fontconfig' 'libxkbcommon' 'libxkbcommon-x11'
+         'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxrandr' 'wayland' 'dbus'
+         'xdg-utils' 'ca-certificates' 'coreutils')
+provides=("updating-universe=$pkgver")
+conflicts=('updating-universe')
+options=('!strip' '!debug')
+source=("UpdatingUniverse-linux-$pkgver::https://universe.updspace.com/objects/blake3/47/2f/472f4490a06fac8f55d0496f97b5c3aee91af1343b4a1c31fe16b6718b6c2a27"
+        'updating-universe' 'updating-universe.desktop' 'updating-universe.svg' 'LICENSE')
+noextract=("UpdatingUniverse-linux-$pkgver")
+sha256sums=('7797b1af03c2d755f2a94b5d0b6003ac55e58c4a839d722f54b83bea26a9a7df'
+            'd0b19883f2f6fdf3c9261e5d748d1ece159735b9d4f72eecb5078293e181b4f3'
+            'f8ff76b15c8fe029bd0d80f13400768fcc6fd30f15bb30037c4690477875a34d'
+            '790e4615b33128ee8cae30b41bde963831befd415e4d982bbed5553369675475'
+            '0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0')
+
+package() {
+    install -Dm755 "UpdatingUniverse-linux-$pkgver" "$pkgdir/usr/lib/updating-universe/UpdatingUniverse-linux"
+    install -Dm755 updating-universe "$pkgdir/usr/bin/updating-universe"
+    install -Dm644 updating-universe.desktop "$pkgdir/usr/share/applications/updating-universe.desktop"
+    install -Dm644 updating-universe.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/updating-universe.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
