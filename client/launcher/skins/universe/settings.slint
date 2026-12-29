@@ -19,11 +19,13 @@ component PresetCard inherits Press {
     background: root.preset.chosen ? #243838 : root.hover ? Paint.surface : transparent;
     opacity: root.enabled ? 1 : 0.65;
     VerticalLayout {
-        padding-left: Room.tight ? 14px : 17px;
-        padding-right: 10px;
+        padding-left: Frame.narrow ? 9px : Room.tight ? 14px : 17px;
+        padding-right: Frame.narrow ? 6px : 10px;
         padding-top: Room.tight ? 10px : 14px;
         Words {
             text: root.preset.name;
+            font-size: Frame.narrow ? 15px : 16px;
+            overflow: elide;
             font-weight: 590;
             color: root.hover && !root.preset.chosen ? Paint.teal : Paint.ink;
         }
@@ -32,7 +34,8 @@ component PresetCard inherits Press {
         }
         Words {
             text: root.preset.detail;
-            font-size: 14px;
+            font-size: Frame.narrow ? 13px : 14px;
+            overflow: elide;
             color: Paint.dim;
         }
         Rectangle {
@@ -576,7 +579,7 @@ export component SettingsPage inherits Rectangle {
             Primary {
                 text: "Сохранить";
                 size: 14px;
-                enabled: Universe.changed && Universe.ram-known;
+                enabled: (Universe.changed || Universe.first-choice) && Universe.ram-known;
                 clicked => {
                     Universe.save-settings();
                 }

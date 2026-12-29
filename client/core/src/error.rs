@@ -40,7 +40,14 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
 
 impl CoreError {
     pub fn server_unreachable(&self) -> bool {
-        matches!(self, CoreError::Transport(_) | CoreError::NoEndpoint)
+        match self {
+            Self::Transport(_) | Self::NoEndpoint => true,
+            Self::App { code, .. } => matches!(
+                code.as_str(),
+                "unavailable" | "deadline_exceeded" | "resource_exhausted"
+            ),
+            _ => false,
+        }
     }
 }
 

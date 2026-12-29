@@ -73,10 +73,13 @@ async fn pass(state: &AppState) -> Result<(IdentityClient, String), Trouble> {
         Ok(None) => Err(Trouble::SignInAgain),
         Err(error) => {
             tracing::warn!(%error, "вход не продлился");
-            Err(if error.server_unreachable() {
-                Trouble::Unavailable(ID_DOWN.into())
-            } else {
-                Trouble::SignInAgain
+            Err(match error {
+                CoreError::App { code, .. } if code == "unauthenticated" => Trouble::SignInAgain,
+                CoreError::Io(_) => Trouble::Unavailable(
+                    "Не удалось прочитать сохранённый вход на этом устройстве. Повтори попытку."
+                        .into(),
+                ),
+                _ => Trouble::Unavailable(ID_DOWN.into()),
             })
         }
     }
@@ -138,12 +141,35 @@ fn merge(portal: Vec<PortalProject>, builds: Vec<BuildDto>) -> Catalogue {
     }
 }
 
+async fn portal_projects(
+    state: &AppState,
+    identity: &IdentityClient,
+    access: &str,
+    generation: u64,
+) -> Result<Vec<PortalProject>, Trouble> {
+    let mut result = identity.projects(access).await;
+    if matches!(result, Err(IdentityError::LoginRequired)) {
+        // Rotation invalidates the previous access immediately, even for
+        // requests already in flight. Wait for the keeper, then retry once
+        // only if this same login now has a different token.
+        let current = {
+            let _operation = state.auth.operation.lock().await;
+            if state.auth.generation() != generation {
+                return Err(Trouble::Unavailable(ID_DOWN.into()));
+            }
+            state.auth.access()
+        };
+        if let Some(current) = current.filter(|token| token != access) {
+            result = identity.projects(&current).await;
+        }
+    }
+    result.map_err(|error| trouble("каталог миров", error))
+}
+
 pub async fn catalogue(state: &AppState) -> Result<Catalogue, Trouble> {
+    let generation = state.auth.generation();
     let (identity, access) = pass(state).await?;
-    let portal = identity
-        .projects(&access)
-        .await
-        .map_err(|error| trouble("каталог миров", error))?;
+    let portal = portal_projects(state, &identity, &access, generation).await?;
     let builds = if DEMO {
         demo_builds(&portal)
     } else {
@@ -178,7 +204,9 @@ pub async fn authorize(state: &AppState, project: &str) -> Result<(), Failure> {
     let result = if DEMO {
         identity.authorize_launch(&access, project).await
     } else {
-        let digest = state.core.synced_manifest(project)
+        let digest = state
+            .core
+            .synced_manifest(project)
             .ok_or("Сначала обнови файлы сборки")?;
         identity.authorize_verified(&access, project, &digest).await
     };
@@ -189,7 +217,8 @@ pub async fn authorize(state: &AppState, project: &str) -> Result<(), Failure> {
             Err(match error {
                 IdentityError::LoginRequired => Failure::from(LOGIN_OVER),
                 IdentityError::Conflict => Failure {
-                    message: "Сборка обновилась. Повтори запуск, чтобы проверить новые файлы.".into(),
+                    message: "Сборка обновилась. Повтори запуск, чтобы проверить новые файлы."
+                        .into(),
                     retry: true,
                 },
                 IdentityError::AccessChanged => {
@@ -501,6 +530,124 @@ async fn stored_access(state: &AppState, uuid: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn an_open_launcher_recovers_after_a_refresh_outage() {
+        use crate::auth::Session;
+        use laminara_core::{Core, account::GameSession, paths::LaminaraPaths, state::Account};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let down = br#"{"code":"unavailable"}"#.as_slice();
+            let revoked = br#"{"code":"unauthenticated"}"#.as_slice();
+            // RefreshResponse with access="new", expiry=i64::MAX and refresh="two".
+            let renewed = b"\x0a\x14\x0a\x03new\x10\xff\xff\xff\xff\xff\xff\xff\xff\x7f\x1a\x03two";
+            for (status, token, body) in [
+                (503, "one", down),
+                (503, "one", down),
+                (200, "one", renewed.as_slice()),
+                (401, "old", revoked),
+                (200, "new", br#"{"projects":[]}"#),
+                (401, "two", revoked),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let refresh = line.contains("/Refresh ");
+                assert!(refresh || line.contains("/v1/me/projects "));
+                let mut bearer = false;
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    bearer |= line
+                        .trim()
+                        .eq_ignore_ascii_case(&format!("authorization: Bearer {token}"));
+                }
+                if refresh {
+                    let mut request = [0; 5];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request[2..], token.as_bytes());
+                } else {
+                    assert!(bearer);
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "endpoints": [{"id":"main", "baseUrl":url}],
+            "serverPublicKeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "installDir": dir.path().join("game")
+        })).unwrap();
+        let paths = LaminaraPaths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+        };
+        let state = AppState {
+            core: Core::new(paths, config).unwrap(),
+            identity: Some(IdentityClient::new(&url).unwrap()),
+            auth: Default::default(),
+            sync_job: Default::default(),
+            sync_jobs_started: Default::default(),
+            game: Default::default(),
+            game_log: Default::default(),
+            face: Default::default(),
+            log_dir: dir.path().into(),
+            data_dir: dir.path().into(),
+            authlib_jar: Default::default(),
+            album: None,
+            album_fault: None,
+        };
+        state.auth.store_refresh("main", "id", "one").await.unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        let generation = state.auth.set_session(Session {
+            account: Account {
+                uuid: "id".into(),
+                name: "Player".into(),
+                endpoint_id: "main".into(),
+            },
+            access: zeroize::Zeroizing::new("old".into()),
+            access_expires_unix_nanos: now + 30_000_000_000,
+            game: GameSession {
+                uuid: "id".into(),
+                name: "Player".into(),
+                access_token: "game".into(),
+                client_token: "client".into(),
+            },
+        });
+        let during_grace = pass(&state).await.map(|(_, access)| access);
+        state.auth.update_access("old".into(), 0);
+        let expired = pass(&state).await.map(|(_, access)| access);
+        assert_eq!(expired, Err(Trouble::Unavailable(ID_DOWN.into())));
+        assert_eq!(during_grace.as_deref(), Ok("old"));
+        let (first, second) = tokio::join!(pass(&state), pass(&state));
+        let (identity, access) = first.unwrap();
+        assert_eq!(access, "new");
+        assert_eq!(second.unwrap().1, "new");
+        assert_eq!(state.auth.generation(), generation);
+        assert!(
+            portal_projects(&state, &identity, "old", generation)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        state.auth.update_access("new".into(), now + 30_000_000_000);
+        assert!(matches!(pass(&state).await, Err(Trouble::SignInAgain)));
+        server.await.unwrap();
+    }
 
     fn build(name: &str, locked: bool) -> BuildDto {
         let mut build = demo_builds(&[portal(name)]).remove(0);

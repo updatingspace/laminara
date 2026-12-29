@@ -103,9 +103,61 @@ struct Editor {
 #[derive(Clone, PartialEq)]
 struct Choice {
     bits: u8,
+    custom_bits: Option<u8>,
+    custom_active: bool,
     /// `None` follows the effects.
     memory: Option<u32>,
     pack: Option<String>,
+}
+
+impl Choice {
+    fn from_project(bits: u8, prefs: ProjectPrefs) -> Self {
+        let custom_active = rules::preset_of(bits).is_none()
+            || (prefs.custom_active && prefs.custom_bits == Some(bits));
+        Self {
+            bits,
+            custom_bits: if custom_active {
+                Some(bits)
+            } else {
+                prefs
+                    .custom_bits
+                    .filter(|&saved| saved < 1 << TOGGLES.len())
+            },
+            custom_active,
+            memory: prefs.memory_gib,
+            pack: prefs.shader,
+        }
+    }
+
+    fn prefs(&self) -> ProjectPrefs {
+        ProjectPrefs {
+            memory_gib: self.memory,
+            shader: self.pack.clone(),
+            custom_bits: self.custom_bits,
+            custom_active: self.custom_active,
+        }
+    }
+
+    fn use_custom(&mut self, bits: u8) {
+        self.bits = bits;
+        self.custom_bits = Some(bits);
+        self.custom_active = true;
+    }
+
+    fn pick(&mut self, index: usize) {
+        if let Some(preset) = PRESETS.get(index) {
+            self.bits = preset.bits;
+            self.custom_active = false;
+        } else if index == PRESETS.len() {
+            self.use_custom(self.custom_bits.unwrap_or(self.bits));
+        }
+    }
+
+    fn flip(&mut self, index: usize) {
+        if index < TOGGLES.len() {
+            self.use_custom(self.bits ^ (1 << index));
+        }
+    }
 }
 
 enum Settings {
@@ -132,6 +184,7 @@ struct Draft {
 #[derive(Clone)]
 enum Act {
     Play,
+    KeepPreset(String),
     OpenSettings,
     StopGame,
     ChooseAccount(String, i32),
@@ -416,13 +469,10 @@ impl App {
             vec![("Завершить".into(), Act::StopGame)],
         ));
 
-        on!(on_pick_preset, |app, index| app.edit(|choice| {
-            if let Some(preset) = PRESETS.get(index as usize) {
-                choice.bits = preset.bits;
-            }
-        }));
+        on!(on_pick_preset, |app, index| app
+            .edit(|choice| choice.pick(index as usize)));
         on!(on_flip, |app, index| app
-            .edit(|choice| choice.bits ^= 1 << index));
+            .edit(|choice| choice.flip(index as usize)));
         on!(on_set_ram, |app, amount| app
             .edit(|choice| choice.memory = Some(amount.max(1) as u32)));
         on!(on_auto_ram, |app| app.edit(|choice| choice.memory = None));
@@ -1284,6 +1334,20 @@ impl App {
             .as_ref()
             .is_some_and(|found| rules::has_all_toggles(&found.model));
         let prefs = self.universe.state.borrow().prefs.project(&project.id);
+        if switches && !self.universe.state.borrow().prefs.has_project(&project.id) {
+            let current = rules::preset_of(bits).map_or("Свой набор", |i| PRESETS[i].name);
+            self.ask(
+                "Первый запуск на этом сервере",
+                &format!(
+                    "Сейчас выбран набор «{current}». Можно выбрать один из четырёх готовых наборов или собрать свой. Выбор сохранится на этом устройстве."
+                ),
+                vec![
+                    ("Выбрать набор".into(), Act::OpenSettings),
+                    ("Оставить текущий".into(), Act::KeepPreset(project.id)),
+                ],
+            );
+            return;
+        }
         let amount = prefs
             .memory_gib
             .filter(|&amount| (1..=installed).contains(&amount))
@@ -1387,20 +1451,18 @@ impl App {
         state.settings = match loaded {
             Err(message) => Settings::Failed(message),
             Ok((model, selection)) => {
-                let prefs = state.prefs.project(&project.id);
+                let mut prefs = state.prefs.project(&project.id);
                 let graphics = rules::has_all_toggles(&model);
                 let installed = self.universe.installed.unwrap_or(1);
                 let packs: Vec<String> = packs
                     .into_iter()
                     .filter(|name| !name.to_lowercase().starts_with("complementaryreimagined"))
                     .collect();
-                let saved = Choice {
-                    bits: rules::read_bits(&model, &selection),
-                    memory: prefs
-                        .memory_gib
-                        .filter(|amount| (1..=installed).contains(amount)),
-                    pack: prefs.shader.filter(|name| packs.contains(name)),
-                };
+                prefs.memory_gib = prefs
+                    .memory_gib
+                    .filter(|amount| (1..=installed).contains(amount));
+                prefs.shader = prefs.shader.filter(|name| packs.contains(name));
+                let saved = Choice::from_project(rules::read_bits(&model, &selection), prefs);
                 Settings::Ready(Box::new(Editor {
                     project: project.id,
                     model,
@@ -1518,13 +1580,7 @@ impl App {
                     editor.selection = selection;
                 }
                 prefs
-                    .save_project(
-                        &editor.project,
-                        ProjectPrefs {
-                            memory_gib: next.memory,
-                            shader: next.pack.clone(),
-                        },
-                    )
+                    .save_project(&editor.project, next.prefs())
                     .map_err(|error| {
                         tracing::warn!(%error, "настройки проекта не сохранились");
                         "Не удалось сохранить настройки. Проверь свободное место.".to_string()
@@ -2082,6 +2138,26 @@ impl App {
         self.window.invoke_refocus();
         match act {
             Some(Act::Play) => self.spawn(|app| async move { app.depart(true).await }),
+            Some(Act::KeepPreset(project)) => {
+                if self.model.borrow().selected.as_ref() != Some(&project) {
+                    return;
+                }
+                let result = {
+                    let mut state = self.universe.state.borrow_mut();
+                    let prefs = state.prefs.project(&project);
+                    state.prefs.save_project(&project, prefs)
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, "выбор набора не сохранился");
+                    self.ask(
+                        "Не удалось сохранить выбор",
+                        "Проверь свободное место и повтори запуск.",
+                        vec![],
+                    );
+                } else {
+                    self.spawn(|app| async move { app.depart(false).await });
+                }
+            }
             Some(Act::OpenSettings) => self.open_page(Page::Settings),
             Some(Act::StopGame) => self.spawn(|app| async move { app.stop_game().await }),
             Some(Act::ChooseAccount(uuid, place)) => {
@@ -2264,6 +2340,7 @@ impl App {
             _ => {
                 shown.set_settings_ready(false);
                 shown.set_changed(false);
+                shown.set_first_choice(false);
                 shown.set_custom("".into());
                 return;
             }
@@ -2277,18 +2354,28 @@ impl App {
         let amount = editor.now.memory.unwrap_or(suggested);
         shown.set_settings_ready(true);
         shown.set_graphics(editor.graphics);
-        let preset = rules::preset_of(bits);
         shown.set_custom(
-            match (known, editor.graphics, preset) {
-                (false, ..) => "Запуск недоступен",
-                (true, true, None) => "Свой набор",
-                _ => "",
+            if known {
+                ""
+            } else {
+                "Запуск недоступен"
             }
             .into(),
         );
         if editor.graphics {
+            let chosen = if editor.now.custom_active {
+                Some(PRESETS.len())
+            } else {
+                rules::preset_of(bits)
+            };
+            let custom = rules::Preset {
+                name: "Свой набор",
+                detail: "Свои настройки",
+                bits: editor.now.custom_bits.unwrap_or(bits),
+            };
             let presets = PRESETS
                 .iter()
+                .chain([&custom])
                 .enumerate()
                 .map(|(index, item)| {
                     let need = rules::minimum(&editor.memory, item.bits);
@@ -2302,7 +2389,7 @@ impl App {
                             format!("Нужно {need} ГБ · недоступно")
                         }
                         .into(),
-                        chosen: known && preset == Some(index),
+                        chosen: known && chosen == Some(index),
                         enabled,
                     }
                 })
@@ -2370,8 +2457,12 @@ impl App {
             .map_or(0, |index| index + 1);
         shown.set_shader(position as i32);
         let changed = editor.now != editor.saved;
+        let first = editor.graphics && !state.prefs.has_project(&editor.project);
         shown.set_changed(changed);
-        if changed && state.settings_status.is_empty() {
+        shown.set_first_choice(first);
+        if first && state.settings_status.is_empty() {
+            shown.set_settings_status("Выбери набор для этого сервера и сохрани настройки".into());
+        } else if changed && state.settings_status.is_empty() {
             shown.set_settings_status("Для следующего запуска".into());
         }
     }
@@ -2453,6 +2544,26 @@ fn joins_directly(minecraft: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flipping_a_switch_always_selects_custom_even_if_it_matches_a_preset() {
+        let mut choice = Choice::from_project(PRESETS[3].bits, ProjectPrefs::default());
+        assert!(!choice.custom_active);
+        choice.flip(5);
+        assert_eq!(choice.bits, PRESETS[2].bits);
+        assert!(choice.custom_active);
+        let mut restored = Choice::from_project(choice.bits, choice.prefs());
+        assert!(restored.custom_active);
+        restored.pick(0);
+        assert!(!restored.custom_active);
+        let mut reopened = Choice::from_project(restored.bits, restored.prefs());
+        reopened.pick(PRESETS.len());
+        assert!(reopened.custom_active);
+        assert_eq!(reopened.bits, PRESETS[2].bits);
+        reopened.pick(1);
+        reopened.flip(6);
+        assert_eq!(reopened.bits, PRESETS[1].bits | (1 << 6));
+    }
 
     #[test]
     fn quick_play_follows_the_game_version() {

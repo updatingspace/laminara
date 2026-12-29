@@ -186,6 +186,9 @@ impl Vault {
 #[derive(Default)]
 pub struct AuthManager {
     vault: Vault,
+    /// A rotation invalidates the previous secret immediately. If the vault
+    /// fails to write, never send its obsolete token again during this run.
+    pending_refresh: Mutex<HashMap<String, Zeroizing<String>>>,
     pub operation: tokio::sync::Mutex<()>,
     session: Mutex<Option<Session>>,
     generation: AtomicU64,
@@ -246,27 +249,42 @@ impl AuthManager {
         uuid: &str,
         refresh: &str,
     ) -> Result<(), String> {
-        self.vault
-            .store(Self::entry(endpoint_id, uuid), refresh.into())
-            .await
+        let key = Self::entry(endpoint_id, uuid);
+        self.vault.store(key.clone(), refresh.into()).await?;
+        self.pending_refresh.lock().unwrap().remove(&key);
+        Ok(())
     }
 
     pub async fn keep_refresh(&self, endpoint_id: &str, uuid: &str, refresh: &str) {
         if let Err(e) = self.store_refresh(endpoint_id, uuid, refresh).await {
+            self.pending_refresh.lock().unwrap().insert(
+                Self::entry(endpoint_id, uuid),
+                Zeroizing::new(refresh.into()),
+            );
             tracing::warn!("refresh token save failed for {uuid}: {e}");
         }
     }
 
     pub async fn load_refresh(&self, endpoint_id: &str, uuid: &str) -> Option<String> {
-        load_secret(
-            "refresh token",
-            self.vault.load(Self::entry(endpoint_id, uuid)),
-        )
-        .await
+        load_secret("refresh token", self.try_load_refresh(endpoint_id, uuid)).await
+    }
+
+    pub async fn try_load_refresh(
+        &self,
+        endpoint_id: &str,
+        uuid: &str,
+    ) -> Result<Option<String>, String> {
+        let key = Self::entry(endpoint_id, uuid);
+        if let Some(refresh) = self.pending_refresh.lock().unwrap().get(&key) {
+            return Ok(Some(refresh.to_string()));
+        }
+        self.vault.load(key).await
     }
 
     pub async fn clear_account(&self, endpoint_id: &str, uuid: &str) -> Result<(), String> {
-        self.vault.delete(Self::entry(endpoint_id, uuid)).await?;
+        let key = Self::entry(endpoint_id, uuid);
+        self.vault.delete(key.clone()).await?;
+        self.pending_refresh.lock().unwrap().remove(&key);
         self.vault.delete(Self::game_entry(endpoint_id, uuid)).await
     }
 
@@ -369,6 +387,30 @@ impl AuthManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rotation_during_a_vault_failure_keeps_the_new_secret_for_this_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logins.json");
+        let auth = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
+        auth.store_refresh("main", "alice", "old").await.unwrap();
+        let draft = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir(&draft).unwrap();
+        auth.keep_refresh("main", "alice", "new").await;
+        assert_eq!(
+            auth.load_refresh("main", "alice").await.as_deref(),
+            Some("new")
+        );
+        assert!(auth.load_refresh("other", "alice").await.is_none());
+        std::fs::remove_dir(&draft).unwrap();
+        auth.keep_refresh("main", "alice", "next").await;
+        assert_eq!(
+            auth.load_refresh("main", "alice").await.as_deref(),
+            Some("next")
+        );
+        auth.clear_account("main", "alice").await.unwrap();
+        assert!(auth.load_refresh("main", "alice").await.is_none());
+    }
 
     #[tokio::test]
     async fn leaving_one_account_keeps_the_secrets_of_another() {

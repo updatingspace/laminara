@@ -14,6 +14,10 @@ pub struct ProjectPrefs {
     pub memory_gib: Option<u32>,
     /// File name inside `shaderpacks`. `None` is the pack from the build.
     pub shader: Option<String>,
+    /// Remember the last manual combination when a ready-made set is active.
+    pub custom_bits: Option<u8>,
+    /// A manual combination may be identical to one of the ready-made sets.
+    pub custom_active: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +49,10 @@ impl Prefs {
 
     pub fn project(&self, id: &str) -> ProjectPrefs {
         self.saved.projects.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn has_project(&self, id: &str) -> bool {
+        self.saved.projects.contains_key(id)
     }
 
     pub fn save_project(&mut self, id: &str, prefs: ProjectPrefs) -> std::io::Result<()> {
@@ -95,11 +103,15 @@ mod tests {
         let manual = ProjectPrefs {
             memory_gib: Some(9),
             shader: Some("Мой.zip".into()),
+            custom_bits: Some(0b1011010),
+            custom_active: true,
         };
         prefs.save_project("aef", manual.clone()).unwrap();
         prefs.select("rowan", "vanilla").unwrap();
 
         let again = Prefs::open(dir.path());
+        assert!(again.has_project("aef"));
+        assert!(!again.has_project("vanilla"));
         assert_eq!(again.project("aef"), manual);
         assert_eq!(again.project("vanilla"), ProjectPrefs::default());
         assert_eq!(again.selected("rowan"), Some("vanilla"));

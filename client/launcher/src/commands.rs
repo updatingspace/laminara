@@ -176,7 +176,12 @@ async fn renew(state: &AppState) -> Result<(), CoreError> {
     let Some((endpoint_id, uuid, _)) = state.auth.identity() else {
         return Ok(());
     };
-    let Some(refresh) = state.auth.load_refresh(&endpoint_id, &uuid).await else {
+    let Some(refresh) = state
+        .auth
+        .try_load_refresh(&endpoint_id, &uuid)
+        .await
+        .map_err(CoreError::Io)?
+    else {
         return Err(CoreError::App {
             code: "unauthenticated".into(),
             message: "no stored login".into(),
@@ -193,10 +198,32 @@ async fn renew(state: &AppState) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn retryable_renewal(error: &CoreError) -> bool {
+    error.server_unreachable() || matches!(error, CoreError::Io(_))
+}
+
+/// The keeper must still see the failure and back off. Foreground requests
+/// may use the remaining lifetime of an access token during a brief outage.
+async fn renew_for_request(state: &AppState) -> Result<(), CoreError> {
+    match renew_if_stale(state).await {
+        Err(error)
+            if retryable_renewal(&error)
+                && state
+                    .auth
+                    .access_expiry()
+                    .is_some_and(|expiry| expiry > now_unix_nanos()) =>
+        {
+            tracing::warn!(%error, "продление отложено, текущий вход ещё действует");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// The access token for a protected call, renewed first when it is about to end.
 pub(crate) async fn fresh_access(state: &AppState) -> Result<Option<String>, CoreError> {
     let _operation = state.auth.operation.lock().await;
-    renew_if_stale(state).await?;
+    renew_for_request(state).await?;
     Ok(state.auth.access())
 }
 
@@ -229,16 +256,14 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
                     retry_pause = Duration::ZERO;
                     failures = 0;
                 }
-                Err(e) if e.server_unreachable() => {
+                Err(e) if retryable_renewal(&e) => {
                     failures += 1;
                     retry_pause = laminara_core::backoff::pause(
                         failures,
                         FIRST_RETRY_PAUSE,
                         LONGEST_RETRY_PAUSE,
                     );
-                    tracing::warn!(
-                        "сервер не ответил на продление, повтор через {retry_pause:?}: {e}"
-                    );
+                    tracing::warn!("вход не продлился, повтор через {retry_pause:?}: {e}");
                 }
                 Err(e) => {
                     tracing::warn!("token keeper stopping: {e}");
@@ -770,7 +795,7 @@ pub async fn launch(
         .ok_or("Сессия истекла. Подтверди вход заново")?;
     let authlib = state.authlib_jar.clone();
 
-    renew_if_stale(state)
+    renew_for_request(state)
         .await
         .map_err(|e| player_error("renew before a start", e))?;
     state
@@ -824,7 +849,7 @@ pub async fn launch(
         ))
     })
     .await?;
-    renew_if_stale(state)
+    renew_for_request(state)
         .await
         .map_err(|e| player_error("renew before a start", e))?;
     crate::service::authorize(state, &profile).await?;
