@@ -74,21 +74,28 @@ impl SecretFile {
         }
     }
 
-    fn read(&self) -> Result<BTreeMap<String, String>, String> {
-        match std::fs::read(&self.path) {
-            Ok(text) => serde_json::from_slice(&Zeroizing::new(text))
-                .map_err(|_| "the login file is damaged".to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => Err(error.to_string()),
+    fn read(&self, replace_damaged: bool) -> Result<BTreeMap<String, String>, String> {
+        let text = match std::fs::read(&self.path) {
+            Ok(text) => Zeroizing::new(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        match serde_json::from_slice(&text) {
+            Ok(secrets) => Ok(secrets),
+            Err(_) if replace_damaged => {
+                tracing::warn!("файл входов повреждён, сохраняю новый вход");
+                Ok(BTreeMap::new())
+            }
+            Err(_) => Err("the login file is damaged".into()),
         }
     }
 
     fn change(&self, edit: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut secrets = self.read().unwrap_or_else(|error| {
-            tracing::warn!(%error, "сохранённые входы не прочитались, начинаю заново");
-            BTreeMap::new()
-        });
+        // A transient read failure must never replace other characters' logins.
+        let mut secrets = self.read(true)?;
         edit(&mut secrets);
         let text = Zeroizing::new(serde_json::to_vec(&secrets).map_err(|e| e.to_string())?);
         self.write(&text).map_err(|error| error.to_string())
@@ -116,7 +123,7 @@ impl SecretFile {
 
     fn get(&self, name: &str) -> Result<Option<String>, String> {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(self.read()?.remove(name))
+        Ok(self.read(false)?.remove(name))
     }
 }
 
@@ -270,6 +277,27 @@ impl AuthManager {
         }
     }
 
+    pub fn needs_refresh_save(&self) -> bool {
+        self.identity().is_some_and(|(endpoint, uuid, _)| {
+            self.pending_refresh
+                .lock()
+                .unwrap()
+                .contains_key(&Self::entry(&endpoint, &uuid))
+        })
+    }
+
+    /// The caller holds the account operation lock. Never re-save a signed-out login.
+    pub async fn retry_refresh_save(&self) {
+        let Some((endpoint, uuid, _)) = self.identity() else {
+            return;
+        };
+        let key = Self::entry(&endpoint, &uuid);
+        let pending = self.pending_refresh.lock().unwrap().get(&key).cloned();
+        if let Some(refresh) = pending {
+            self.keep_refresh(&endpoint, &uuid, &refresh).await;
+        }
+    }
+
     pub async fn load_refresh(&self, endpoint_id: &str, uuid: &str) -> Option<String> {
         load_secret("refresh token", self.try_load_refresh(endpoint_id, uuid)).await
     }
@@ -309,13 +337,25 @@ impl AuthManager {
     }
 
     pub async fn load_game(&self, endpoint_id: &str, uuid: &str) -> Option<(String, String)> {
-        let raw = load_secret(
-            "game session secret",
-            self.vault.load(Self::game_entry(endpoint_id, uuid)),
-        )
-        .await?;
-        let (access, client) = raw.split_once('\n')?;
-        Some((access.to_string(), client.to_string()))
+        match self.try_load_game(endpoint_id, uuid).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!("game session secret unavailable: {error}");
+                None
+            }
+        }
+    }
+
+    pub async fn try_load_game(
+        &self,
+        endpoint_id: &str,
+        uuid: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let raw = self.vault.load(Self::game_entry(endpoint_id, uuid)).await?;
+        Ok(raw.and_then(|raw| {
+            let (access, client) = raw.split_once('\n')?;
+            Some((access.to_string(), client.to_string()))
+        }))
     }
 
     pub fn access(&self) -> Option<String> {

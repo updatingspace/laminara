@@ -115,6 +115,7 @@ fn player_message(error: &laminara_core::CoreError) -> String {
     }
 }
 
+#[derive(Debug)]
 pub struct Failure {
     pub message: String,
     pub retry: bool,
@@ -249,6 +250,7 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
     tokio::spawn(async move {
         let mut retry_pause = Duration::ZERO;
         let mut failures = 0u32;
+        let mut save_attempts = 0u32;
         loop {
             let wait = {
                 if state.auth.generation() != generation {
@@ -259,15 +261,30 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
                 };
                 (expiry - now_unix_nanos() - TOKEN_REFRESH_LEAD).max(1_000_000_000) as u64
             };
-            if retry_pause.is_zero() {
-                tokio::time::sleep(Duration::from_nanos(wait)).await;
+            let mut delay = if retry_pause.is_zero() {
+                Duration::from_nanos(wait)
             } else {
-                tokio::time::sleep(retry_pause).await;
+                retry_pause
+            };
+            // Storage retries do not rotate a valid token or count as player activity.
+            if state.auth.needs_refresh_save() && retry_pause.is_zero() {
+                save_attempts = save_attempts.saturating_add(1);
+                delay = delay.min(laminara_core::backoff::pause(
+                    save_attempts,
+                    FIRST_RETRY_PAUSE,
+                    LONGEST_RETRY_PAUSE,
+                ));
+            } else {
+                save_attempts = 0;
             }
+            tokio::time::sleep(delay).await;
 
             let _operation = state.auth.operation.lock().await;
             if state.auth.generation() != generation {
                 return;
+            }
+            if state.auth.needs_refresh_save() {
+                state.auth.retry_refresh_save().await;
             }
             match renew_if_stale(&state).await {
                 Ok(()) => {
@@ -446,7 +463,7 @@ async fn restore_demo(
     Ok(state.auth.status())
 }
 
-pub async fn restore_session(state: &Arc<AppState>) -> Result<AuthStatus, String> {
+pub async fn restore_session(state: &Arc<AppState>) -> Result<AuthStatus, Failure> {
     let _operation = state.auth.operation.lock().await;
     if state.auth.status().signed_in {
         return Ok(state.auth.status());
@@ -461,16 +478,23 @@ pub(crate) async fn restore_account(
     state: &Arc<AppState>,
     account: laminara_core::config::SelectedAccount,
     strict: bool,
-) -> Result<AuthStatus, String> {
+) -> Result<AuthStatus, Failure> {
     if DEMO {
-        return restore_demo(state, account).await;
+        return restore_demo(state, account).await.map_err(Failure::from);
     }
     let change = crate::auth::CredentialChange::new(&state.core);
     state.core.sign_out();
+    let storage_error = |error: String| {
+        tracing::warn!("login storage unavailable: {error}");
+        Failure::retryable(
+            "Не удалось прочитать вход. Проверь системное хранилище и повтори попытку.".into(),
+        )
+    };
     let Some((access, client)) = state
         .auth
-        .load_game(&account.endpoint_id, &account.uuid)
+        .try_load_game(&account.endpoint_id, &account.uuid)
         .await
+        .map_err(storage_error)?
     else {
         return Err("Сохранённый вход недоступен. Подтверди вход заново.".into());
     };
@@ -482,26 +506,23 @@ pub(crate) async fn restore_account(
     let mut launcher_access_expires = 0i64;
     if let Some(refresh) = state
         .auth
-        .load_refresh(&account.endpoint_id, &account.uuid)
+        .try_load_refresh(&account.endpoint_id, &account.uuid)
         .await
+        .map_err(storage_error)?
     {
         match state.core.refresh(&refresh).await {
             Ok(tokens) => {
                 state
                     .auth
-                    .store_refresh(&account.endpoint_id, &account.uuid, &tokens.refresh)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!("restored refresh token save failed: {error}");
-                        "Не удалось сохранить продлённый вход в хранилище системы".to_string()
-                    })?;
+                    .keep_refresh(&account.endpoint_id, &account.uuid, &tokens.refresh)
+                    .await;
                 launcher_access = tokens.access;
                 launcher_access_expires = tokens.access_expires_unix_nanos;
             }
             Err(e) if !strict && e.server_unreachable() => {
                 tracing::warn!("launcher session refresh unavailable: {e}")
             }
-            Err(e) => return Err(player_error("launcher session refresh", e)),
+            Err(e) => return Err(player_error("launcher session refresh", e).into()),
         }
     }
     if strict && launcher_access.is_empty() {
@@ -511,7 +532,7 @@ pub(crate) async fn restore_account(
     if let Err(e) = state.core.report_machine().await {
         if strict || !e.server_unreachable() {
             tracing::warn!("machine check failed during restore: {e:?}");
-            return Err(player_error("restore machine", e));
+            return Err(player_error("restore machine", e).into());
         }
         tracing::warn!("сервер не ответил на проверку машины, вход сохраняю: {e}");
     }
@@ -589,7 +610,7 @@ pub(crate) async fn restore_account(
             });
             spawn_token_keeper(state.clone(), generation);
         }
-        Err(e) => return Err(player_error("session restore", e)),
+        Err(e) => return Err(player_error("session restore", e).into()),
     }
     change.commit();
     *state.face.lock().await = None;

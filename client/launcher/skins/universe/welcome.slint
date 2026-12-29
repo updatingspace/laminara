@@ -193,6 +193,15 @@ export component WelcomePage inherits Rectangle {
                 leading: 1.55;
                 tint: #ffdaae;
             }
+            if Universe.restore-available: HorizontalLayout {
+                alignment: start;
+                padding-top: 8px;
+                Quiet {
+                    text: Store.busy ? "Проверяем вход…" : "Повторить сохранённый вход";
+                    enabled: !Store.busy;
+                    clicked => { Universe.retry-restore(); }
+                }
+            }
         }
     }
 

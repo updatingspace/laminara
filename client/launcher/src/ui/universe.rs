@@ -214,6 +214,7 @@ struct State {
     login_code: String,
     login_status: String,
     login_notice: String,
+    restore_available: bool,
     login_qr: bool,
     qr: Image,
     accounts_open: bool,
@@ -296,6 +297,7 @@ impl Universe {
                 login_code: String::new(),
                 login_status: String::new(),
                 login_notice: String::new(),
+                restore_available: false,
                 login_qr: false,
                 qr: Image::default(),
                 accounts_open: false,
@@ -465,6 +467,14 @@ impl App {
 
         on!(on_begin_login, |app, qr| app
             .spawn(move |app| async move { app.begin_login(qr).await }));
+        on!(on_retry_restore, |app| app.spawn(|app| async move {
+            if !app.universe.state.borrow().restore_available || !app.begin_account_operation() {
+                return;
+            }
+            app.render();
+            app.continue_startup().await;
+            app.end_account_operation();
+        }));
         on!(on_open_approval, |app| app.open_approval());
         on!(on_cancel_login, |app| app.cancel_login());
 
@@ -631,14 +641,17 @@ impl App {
             return;
         }
         match status {
-            Ok(status) if status.signed_in => self.enter(Page::Home, None).await,
-            Ok(_) => self.greet(""),
-            Err(message) => self.greet(&message),
+            Ok(status) if status.signed_in => {
+                self.universe.state.borrow_mut().restore_available = false;
+                self.enter(Page::Home, None).await;
+            }
+            Ok(_) => self.greet("", false),
+            Err(failure) => self.greet(&failure.message, failure.retry),
         }
     }
 
     /// The welcome screen for a launcher without an active login.
-    fn greet(self: &Rc<Self>, notice: &str) {
+    fn greet(self: &Rc<Self>, notice: &str, retry: bool) {
         {
             let mut model = self.model.borrow_mut();
             model.epoch += 1;
@@ -657,6 +670,7 @@ impl App {
             state.faces.clear();
             state.login = None;
             state.login_notice = notice.into();
+            state.restore_available = retry;
             state.player = Player::unknown(false);
             state.draft = None;
             state.dialog = None;
@@ -803,7 +817,7 @@ impl App {
             self.end_account_operation();
             return;
         }
-        self.greet("");
+        self.greet("", false);
         self.end_account_operation();
     }
 
@@ -815,6 +829,7 @@ impl App {
             state.confirming = state.signed_out || accounts::needs_confirmation(&self.state);
             state.page = Page::Welcome;
             state.login_notice.clear();
+            state.restore_available = false;
         }
         self.close_popups();
         self.move_identity(None);
@@ -875,6 +890,7 @@ impl App {
         let (ticket, intent) = {
             let mut state = self.universe.state.borrow_mut();
             state.login_notice.clear();
+            state.restore_available = false;
             state.login_qr = qr;
             state.login_status = "Готовим запрос…".into();
             let ticket = state.login_ticket;
@@ -2234,6 +2250,9 @@ impl App {
         shown.set_login_code(state.login_code.clone().into());
         shown.set_login_status(state.login_status.clone().into());
         shown.set_login_notice(state.login_notice.clone().into());
+        shown.set_restore_available(
+            state.restore_available && state.page == Page::Welcome && state.login.is_none(),
+        );
         shown.set_login_ready(
             state
                 .login

@@ -140,7 +140,9 @@ pub async fn switch_account(state: &Arc<AppState>, uuid: String) -> Result<AuthS
         .into_iter()
         .find(|account| account.uuid == uuid)
         .ok_or("Персонаж недоступен для текущего UpdSpace ID")?;
-    crate::commands::restore_account(state, account, true).await
+    crate::commands::restore_account(state, account, true)
+        .await
+        .map_err(|failure| failure.message)
 }
 
 pub async fn remove_account(state: &AppState, uuid: String) -> Result<AuthStatus, String> {

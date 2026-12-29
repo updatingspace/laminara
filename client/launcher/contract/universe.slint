@@ -96,6 +96,8 @@ export global Universe {
     in property <string> login-code;
     in property <string> login-status;
     in property <string> login-notice;
+    in property <bool> restore-available;
+    callback retry-restore();
     in property <bool> login-ready;
     in property <image> qr;
     in property <string> note;

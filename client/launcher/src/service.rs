@@ -750,6 +750,140 @@ mod tests {
 
     #[cfg(not(feature = "demo"))]
     #[tokio::test]
+    async fn vault_outage_during_restore_keeps_the_rotated_login() {
+        use crate::auth::{AuthManager, SecretFile, Vault};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logins.json");
+        let unavailable = path.clone();
+        let url = crate::universe::mock::session_api(move |route, _, body| {
+            assert!(route.ends_with("/Refresh"));
+            assert_eq!(body, b"\x0a\x03one");
+            // Simulate storage becoming unavailable after the server rotates the login.
+            fs::rename(&unavailable, unavailable.with_extension("saved")).unwrap();
+            fs::create_dir(&unavailable).unwrap();
+            let response =
+                b"\x0a\x14\x0a\x03new\x10\xff\xff\xff\xff\xff\xff\xff\xff\x7f\x1a\x03two";
+            (200, response.to_vec())
+        });
+        let mut state = test_state(&dir, &url);
+        state.auth = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
+        let state = Arc::new(state);
+        state
+            .core
+            .remember_account(laminara_core::config::SelectedAccount {
+                endpoint_id: "main".into(),
+                name: "Player".into(),
+                uuid: "id".into(),
+                owner_id: None,
+            })
+            .unwrap();
+        state
+            .auth
+            .store_game("main", "id", "game", "client")
+            .await
+            .unwrap();
+        state.auth.store_refresh("main", "id", "one").await.unwrap();
+        let restored = commands::restore_session(&state).await.unwrap();
+        assert!(restored.signed_in);
+        assert_eq!(state.auth.access().as_deref(), Some("new"));
+        fs::remove_dir(&path).unwrap();
+        fs::rename(path.with_extension("saved"), &path).unwrap();
+        assert_eq!(
+            state
+                .auth
+                .try_load_refresh("main", "id")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("two")
+        );
+        assert_eq!(state.auth.game_session().unwrap().access_token, "game");
+        // A fresh vault sees only disk state. The keeper must retry without a network call.
+        let reopened = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path))));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while state.auth.needs_refresh_save() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened
+                .try_load_refresh("main", "id")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            reopened.try_load_game("main", "id").await.unwrap(),
+            Some(("game".into(), "client".into()))
+        );
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn vault_read_failure_is_not_an_expired_login() {
+        use crate::auth::{AuthManager, SecretFile, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(&dir, "http://127.0.0.1:1");
+        state.auth = AuthManager::new(Vault::File(Arc::new(SecretFile::new(dir.path().into()))));
+        state
+            .core
+            .remember_account(laminara_core::config::SelectedAccount {
+                endpoint_id: "main".into(),
+                name: "Player".into(),
+                uuid: "id".into(),
+                owner_id: None,
+            })
+            .unwrap();
+        let state = Arc::new(state);
+        let failure = commands::restore_session(&state).await.err().unwrap();
+        assert!(failure.retry);
+        assert!(failure.message.contains("хранилище"));
+        assert!(!state.auth.status().signed_in);
+        assert_eq!(state.core.saved_accounts().len(), 1);
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn vault_retry_does_not_restore_a_revoked_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::universe::mock::session_api(move |route, _, _| {
+            assert!(route.ends_with("/Refresh"));
+            (401, br#"{"code":"unauthenticated"}"#.to_vec())
+        });
+        let state = Arc::new(test_state(&dir, &url));
+        state
+            .core
+            .remember_account(laminara_core::config::SelectedAccount {
+                endpoint_id: "main".into(),
+                name: "Player".into(),
+                uuid: "id".into(),
+                owner_id: None,
+            })
+            .unwrap();
+        state
+            .auth
+            .store_game("main", "id", "game", "client")
+            .await
+            .unwrap();
+        state.auth.store_refresh("main", "id", "one").await.unwrap();
+        let failure = commands::restore_session(&state).await.err().unwrap();
+        assert!(!failure.retry);
+        assert!(
+            failure.message.contains("Подтверди вход заново"),
+            "{}",
+            failure.message
+        );
+        assert!(!state.auth.status().signed_in);
+        assert!(!state.auth.needs_refresh_save());
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
     async fn an_open_launcher_recovers_after_a_refresh_outage() {
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
