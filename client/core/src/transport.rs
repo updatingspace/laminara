@@ -29,7 +29,7 @@ struct ConnectErrorDetail {
 
 const SECOND_FACTOR_DETAIL: &str = "laminara.api.v1.TwoFactorRequired";
 
-fn client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .http1_only()
         .use_rustls_tls()

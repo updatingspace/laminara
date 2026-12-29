@@ -37,6 +37,8 @@ pub enum UpdateTrouble {
     ServerFailed(String),
     #[error("the server has no signed release")]
     NotPublished,
+    #[error("preview membership required")]
+    PreviewDenied,
     #[error("the release signature is not trusted")]
     Untrusted,
     #[error("the server answered with the channel {0:?}")]
@@ -66,6 +68,12 @@ impl From<CoreError> for UpdateTrouble {
             CoreError::Transport(why) if why.starts_with("http ") => Self::ServerFailed(why),
             CoreError::Transport(why) => Self::Unreachable(why),
             CoreError::NoEndpoint => Self::Unreachable("no endpoint".into()),
+            CoreError::App { code, .. }
+                if CHANNEL == "preview"
+                    && matches!(code.as_str(), "permission_denied" | "unauthenticated") =>
+            {
+                Self::PreviewDenied
+            }
             CoreError::App { code, .. }
                 if matches!(code.as_str(), "unavailable" | "deadline_exceeded") =>
             {
@@ -294,9 +302,23 @@ pub async fn download_artifact(
     let _ = std::fs::remove_file(&dest);
 
     let url = format!("{}/objects/{}", base_url.trim_end_matches('/'), key);
-    let response = transport
-        .client()
-        .get(&url)
+    let request = if CHANNEL == "preview" {
+        let token = transport
+            .access_token()
+            .filter(|value| !value.is_empty())
+            .ok_or(UpdateTrouble::PreviewDenied)?;
+        // Private packages stream directly from the API. Never forward a
+        // session to a redirect target, even on the same host.
+        crate::transport::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| UpdateTrouble::Interrupted(describe(&e)))?
+            .get(&url)
+            .bearer_auth(token)
+    } else {
+        transport.client().get(&url)
+    };
+    let response = request
         .send()
         .await
         .map_err(|e| UpdateTrouble::Interrupted(describe(&e)))?;
@@ -353,6 +375,73 @@ mod tests {
                 size: 10,
             }),
             file_name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_preview_authenticates_the_download_and_refuses_redirects() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Transport::new(crate::transport::default_http_client());
+        let mut item = artifact(
+            Platform::WindowsX64,
+            LauncherArtifactKind::Installer,
+            "test.exe",
+        );
+        let object = item.object.as_mut().unwrap();
+        object.hash = Some(Hash {
+            algo: crate::proto::core::v1::HashAlgo::Blake3 as i32,
+            value: blake3::hash(b"payload").as_bytes().to_vec(),
+        });
+        object.size = 7;
+        let fetch = || download_artifact(&transport, &base, &item, dir.path(), |_, _| {});
+        if CHANNEL == "preview" {
+            assert_eq!(fetch().await.unwrap_err(), UpdateTrouble::PreviewDenied);
+        }
+        transport.set_access_token(Some("tester".into()));
+        for redirect in [false, true] {
+            if redirect && CHANNEL != "preview" {
+                break;
+            }
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 {
+                    if header.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    header
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer tester\r\n"),
+                    CHANNEL == "preview"
+                );
+                let response = if redirect {
+                    "HTTP/1.1 302 Found\r\nLocation: /external\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npayload"
+                };
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (_, result) = tokio::join!(serve, fetch());
+            if redirect {
+                assert_eq!(
+                    result.unwrap_err(),
+                    UpdateTrouble::Missing("http 302".into())
+                );
+            } else {
+                assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"payload");
+            }
         }
     }
 

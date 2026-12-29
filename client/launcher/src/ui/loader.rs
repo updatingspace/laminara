@@ -124,6 +124,10 @@ pub fn excuse(trouble: &Trouble) -> (String, String) {
             "Сервер обновлений ответил ошибкой",
             "Для запуска нужна проверка обновлений. Попробуй чуть позже",
         ),
+        Trouble::App(UpdateTrouble::PreviewDenied) => say(
+            "Нет доступа к Preview",
+            "Закрытая версия доступна участникам тестирования. Проверь UpdSpace ID или установи Stable",
+        ),
         Trouble::App(UpdateTrouble::NotPublished) => say(
             "Сервер не назвал текущую версию",
             "Без неё нельзя проверить, что лаунчер актуален",

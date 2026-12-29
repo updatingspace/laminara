@@ -107,7 +107,8 @@ pub(crate) async fn run(
     stop: &Arc<Stop>,
     report: impl Fn(Part, Stage) + Send + Sync,
 ) -> Result<Outcome, Trouble> {
-    if !crate::commands::DEMO {
+    // Closed builds can only check for releases after sign-in, before play.
+    if !crate::commands::DEMO && update::CHANNEL != "preview" {
         let expected = first.then(|| std::env::var(UPDATED_TO).ok()).flatten();
         if application(state, expected, stop, &report).await? {
             return Ok(Outcome::Replaced);
@@ -176,7 +177,7 @@ fn release_policy(
                 ),
                 _ => false,
             };
-            if outage && !pending.try_exists().map_err(storage)? {
+            if outage && update::CHANNEL == "stable" && !pending.try_exists().map_err(storage)? {
                 tracing::warn!("проверка версии недоступна, известных обновлений нет");
                 return Ok(None);
             }
@@ -246,11 +247,21 @@ pub(crate) async fn before_play(
     if crate::commands::DEMO {
         return Ok(false);
     }
+    let expected = if update::CHANNEL == "preview" {
+        crate::commands::fresh_access(state)
+            .await
+            .map_err(UpdateTrouble::from)?
+            .filter(|token| !token.is_empty())
+            .ok_or(UpdateTrouble::PreviewDenied)?;
+        std::env::var(UPDATED_TO).ok()
+    } else {
+        None
+    };
     let running = state.game.lock().await;
     if running.is_some() {
         return Err(Trouble::Busy);
     }
-    application(state, None, stop, &|_, stage| report(stage)).await
+    application(state, expected, stop, &|_, stage| report(stage)).await
 }
 
 async fn install(
@@ -441,17 +452,16 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path();
         let offline = || Err(UpdateTrouble::Unreachable("timeout".into()));
-        assert!(release_policy(dir, offline()).unwrap().is_none());
-        assert!(
-            release_policy(
-                dir,
-                Err(UpdateTrouble::ServerFailed(
-                    "http 503 Service Unavailable".into()
-                ))
-            )
-            .unwrap()
-            .is_none()
+        let can_skip = update::CHANNEL == "stable";
+        assert_eq!(matches!(release_policy(dir, offline()), Ok(None)), can_skip);
+        let unavailable = Err(UpdateTrouble::ServerFailed(
+            "http 503 Service Unavailable".into(),
+        ));
+        assert_eq!(
+            matches!(release_policy(dir, unavailable), Ok(None)),
+            can_skip
         );
+        assert!(release_policy(dir, Err(UpdateTrouble::PreviewDenied)).is_err());
         assert!(release_policy(dir, Err(UpdateTrouble::ServerFailed("http 403".into()))).is_err());
         assert!(
             release_policy(
@@ -480,7 +490,7 @@ mod tests {
         assert!(release_policy(&reopened, Err(UpdateTrouble::Damaged)).is_err());
         assert!(release_policy(&reopened, offline()).is_err());
         release_policy(&reopened, Ok(Verdict::Current)).unwrap();
-        assert!(release_policy(dir, offline()).unwrap().is_none());
+        assert_eq!(matches!(release_policy(dir, offline()), Ok(None)), can_skip);
         let installer = UpdateTrouble::Installer {
             version: "99.0.0".into(),
         };
