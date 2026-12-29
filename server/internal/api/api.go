@@ -166,6 +166,9 @@ func (s *Service) Refresh(ctx context.Context, req *connect.Request[apiv1.Refres
 	}
 	tokens, err := s.auth.Refresh(ctx, req.Msg.Refresh)
 	if err != nil {
+		if errors.Is(err, auth.ErrSessionsUnavailable) {
+			return nil, connect.NewError(connect.CodeUnavailable, errSignInUnavailable)
+		}
 		return nil, connect.NewError(connect.CodeUnauthenticated, err)
 	}
 	return connect.NewResponse(&apiv1.RefreshResponse{Tokens: toTokens(tokens)}), nil
