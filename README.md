@@ -1,3 +1,13 @@
+# Updating Universe
+
+[Скачать лаунчер](https://universe.updspace.com/download) · [Собрать из исходников](universe/README.md) · [Лицензия AGPLv3](LICENSE)
+
+Клиент для macOS, Windows и Linux на базе [Laminara 2.6.0](https://github.com/Laminara/laminara/commit/6b1915b3710c6f96100cc1cab483a31c00b4c80b).
+В версии 2.7.4 добавлены интерфейс Updating Universe, вход через портал, выбор мира, профили, проверка файлов и поддержка экрана загрузки Dusk.
+Изменения клиента и протокола внесены 29 декабря 2026 года. Серверный код ниже относится к исходному проекту Laminara.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/logo/banner-dark.svg">

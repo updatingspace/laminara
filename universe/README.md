@@ -1,0 +1,47 @@
+# Сборка Updating Universe 2.7.4
+
+Код клиента расположен в `client/`, описания протокола в `proto/`. Версия лаунчера задаётся в `UNIVERSE_VERSION`, версия базового движка в `VERSION`. В `laminara.client.json` находятся публичный адрес сервиса и открытый ключ проверки обновлений.
+
+Выпуск 2.7.4 собран из этих исходников до переноса в форк. В исходной сборке Git показывал изменённое дерево базового коммита 6b1915b. При сборке форка идентификатор в диагностике зависит от текущего коммита. Подпись пакета и время упаковки также могут отличаться.
+
+## Локальная сборка
+
+Понадобятся Git, Python 3, Rust stable с rustup и системный компилятор. Для Ubuntu 24.04 установи `build-essential pkg-config libfontconfig1-dev libxkbcommon-dev libdbus-1-dev`, для macOS нужны Xcode Command Line Tools, для Windows нужны MSVC Build Tools. Запусти команды из корня форка в Bash или Git Bash.
+
+```sh
+export LAMINARA_CLIENT_CONFIG="$PWD/universe/laminara.client.json"
+export LAMINARA_PRODUCT_NAME="Updating Universe"
+export LAMINARA_PUBLISHER="Updating Universe"
+export UU_UPDATE_CHANNEL=stable
+export MACOSX_DEPLOYMENT_TARGET=11.0
+export CARGO_PROFILE_RELEASE_LTO=false
+export SOURCE_SHA="$(git rev-parse HEAD)"
+target="$(rustc -vV | sed -n 's/^host: //p')"
+case "$target" in
+  aarch64-apple-darwin) platform=mac-os-arm64 ;;
+  x86_64-apple-darwin) platform=mac-os ;;
+  x86_64-unknown-linux-gnu) platform=linux ;;
+  x86_64-pc-windows-msvc) platform=windows-x64 ;;
+  *) echo "Unsupported target $target"; exit 1 ;;
+esac
+(cd client && cargo test --locked --workspace) &&
+(cd client && cargo build --locked --release --target "$target" -p laminara --bin laminara) &&
+python3 universe/package.py . "$platform" "$target"
+```
+
+Запускай упаковку в чистом дереве без каталога `dist` и ранее созданного приложения. [GitHub Actions](../.github/workflows/universe.yml) содержит команды для четырёх платформ. Для Windows в CI используется Python из PATH, а путь к конфигурации передаётся в формате Windows.
+
+## Образ для Finder
+
+Архив приложения в `dist/` нужен для обновления. Для первой установки на Mac используй образ диска. Выполни после упаковки приложения на macOS с Python 3.11.
+
+```sh
+python3.11 -m venv .venv-dmg
+.venv-dmg/bin/pip install dmgbuild==2.0.0 ds-store==1.3.4 mac-alias==2.2.4
+.venv-dmg/bin/dmgbuild -s universe/dmg_settings.py \
+  -D "app=$PWD/Updating Universe.app" -D "background=$PWD/universe/dmg-background.png" \
+  "Updating Universe" "dist/UpdatingUniverse-$platform.dmg"
+hdiutil verify "dist/UpdatingUniverse-$platform.dmg"
+```
+
+Сборка для Mac использует локальную подпись ad hoc. Она не заверена Apple. Изменённые клиенты для собственного сервера собирай с его адресом и открытым ключом. Файлы мира и мод Dusk распространяются отдельно от приложения.

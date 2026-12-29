@@ -1,0 +1,22 @@
+{
+  "endpoints": [
+    {
+      "id": "universe.updspace.com",
+      "baseUrl": "https://universe.updspace.com"
+    }
+  ],
+  "serverPublicKeyHex": "252993aa2dbbaf27068aeb4e3648ffe0b5c88bbe7552b54313e90a0d480ba9cd",
+  "trustedPublicKeysHex": [
+    "252993aa2dbbaf27068aeb4e3648ffe0b5c88bbe7552b54313e90a0d480ba9cd"
+  ],
+  "identity": {
+    "baseUrl": "https://universe.updspace.com",
+    "approvalOrigin": "https://universe.updspace.com"
+  },
+  "storageName": "UpdatingUniverse",
+  "branding": {
+    "name": "Updating Universe",
+    "windowTitle": "Updating Universe",
+    "siteUrl": "https://universe.updspace.com"
+  }
+}
