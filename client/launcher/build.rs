@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::{env, fs, path::PathBuf};
 
-const DEFAULT_SKIN: &str = "skins/default";
+const DEFAULT_SKIN: &str = "skins/universe";
+const STOCK_SKIN: &str = "skins/default";
 
 fn main() {
     compile_skin();
@@ -20,7 +21,7 @@ fn compile_skin() {
         .unwrap_or_else(|| here.join(DEFAULT_SKIN));
     let libraries = HashMap::from([
         ("laminara".to_string(), here.join("contract")),
-        ("laminara-default".to_string(), here.join(DEFAULT_SKIN)),
+        ("laminara-default".to_string(), here.join(STOCK_SKIN)),
     ]);
     let config = slint_build::CompilerConfiguration::new().with_library_paths(libraries);
     slint_build::compile_with_config(skin.join("main.slint"), config)
@@ -34,6 +35,36 @@ fn stamp_version() {
         .unwrap_or_else(|_| env::var("CARGO_PKG_VERSION").unwrap());
     println!("cargo:rustc-env=LAMINARA_VERSION={version}");
     println!("cargo:rerun-if-changed=../../VERSION");
+    // Laminara keeps its own number. Players get releases numbered here.
+    let ours = env::var("UNIVERSE_VERSION")
+        .ok()
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or_else(|| fs::read_to_string("../../UNIVERSE_VERSION").expect("UNIVERSE_VERSION"));
+    println!("cargo:rustc-env=UNIVERSE_RELEASE={}", ours.trim());
+    println!("cargo:rerun-if-env-changed=UNIVERSE_VERSION");
+    println!("cargo:rerun-if-env-changed=UNIVERSE_KEYCHAIN");
+    println!("cargo:rerun-if-changed=../../UNIVERSE_VERSION");
+    // The engine commit is the release tag this tree grew from.
+    let engine = git(&["rev-parse", "--short=7", &format!("v{version}^{{commit}}")]);
+    println!("cargo:rustc-env=UNIVERSE_ENGINE_COMMIT={engine}");
+    println!(
+        "cargo:rustc-env=UNIVERSE_COMMIT={}",
+        git(&["describe", "--always", "--dirty", "--exclude=*"])
+    );
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    // A commit moves the branch, not HEAD itself.
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+}
+
+fn git(arguments: &[&str]) -> String {
+    std::process::Command::new("git")
+        .args(arguments)
+        .output()
+        .ok()
+        .filter(|reply| reply.status.success())
+        .and_then(|reply| String::from_utf8(reply.stdout).ok())
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn embed_client_config() {

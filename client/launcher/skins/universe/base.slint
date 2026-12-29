@@ -1,0 +1,339 @@
+import { Universe } from "@laminara/contract.slint";
+
+export global Paint {
+    out property <color> bg: #11141b;
+    out property <color> surface: #242730;
+    out property <color> menu: #201e29;
+    out property <color> ink: #fff8e9;
+    out property <color> dim: #bfc3cc;
+    out property <color> gold: #ffda91;
+    out property <color> gold-bright: #ffe5af;
+    out property <color> gold-ink: #211a19;
+    out property <color> teal: #9dd6cc;
+    out property <color> warn: #ffb595;
+    out property <color> line: #ffffff2e;
+    out property <string> serif: "Georgia";
+    // Natural line height of each face in font sizes, measured by the window.
+    in-out property <float> sans-line: 1.19;
+    in-out property <float> serif-line: 1.14;
+    out property <easing> settle: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+// Window measures from the reference stylesheet.
+export global Frame {
+    in-out property <length> width: 1180px;
+    in-out property <length> height: 720px;
+    // The last input came from the keyboard, so focus set by code is shown too.
+    in-out property <bool> keyboard;
+    out property <bool> narrow: root.width <= 980px;
+    out property <bool> low: root.height <= 715px;
+    out property <bool> lower: root.height <= 665px;
+    out property <bool> lowest: root.height <= 650px;
+    out property <length> margin: root.narrow ? root.width * 0.036 : clamp(root.width * 0.052, 28px, 112px);
+    out property <length> header: clamp(root.height * 0.13, 78px, 112px);
+    out property <length> inner: root.width - 2 * root.margin;
+    out property <length> foot: root.lower ? 20px : clamp(root.height * 0.055, 22px, 78px);
+}
+
+// Text with CSS line height: `leading` counts font sizes, not natural lines.
+export component Words inherits Text {
+    in property <float> leading: 1.45;
+    in property <float> tracking: 0;
+    color: Paint.ink;
+    font-size: 16px;
+    vertical-alignment: center;
+    letter-spacing: root.font-size * root.tracking;
+    line-height-factor: root.leading / (root.font-family == Paint.serif ? Paint.serif-line : Paint.sans-line);
+}
+
+// One serif line. Its box is exactly the CSS line, while the text inside gets
+// spare room: the renderer clips glyphs to their own item.
+export component Title inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size;
+    in property <float> leading: 1.1;
+    in property <float> tracking: -0.04;
+    in property <bool> italic;
+    in property <color> tint: Paint.ink;
+    in property <string> family: Paint.serif;
+    in property <int> weight: 400;
+    height: root.font-size * root.leading;
+    min-width: inner.preferred-width;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    inner := Words {
+        x: 0;
+        y: -root.font-size * 0.3;
+        width: max(parent.width, self.preferred-width) + root.font-size * 0.2;
+        height: parent.height + root.font-size * 0.6;
+        text: root.text;
+        font-family: root.family;
+        font-italic: root.italic;
+        font-size: root.font-size;
+        font-weight: root.weight;
+        leading: root.leading;
+        tracking: root.tracking;
+        color: root.tint;
+        accessible-role: none;
+    }
+}
+
+// Wrapped text. Layouts ask for a height before they know the width, so the
+// height is bound to the finished width here.
+export component Paragraph inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 14px;
+    in property <float> leading: 1.45;
+    in property <color> tint: Paint.dim;
+    height: inner.preferred-height;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    inner := Words {
+        x: 0;
+        width: root.width;
+        text: root.text;
+        font-size: root.font-size;
+        leading: root.leading;
+        color: root.tint;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+export component Glyph inherits Image {
+    in property <length> size: 20px;
+    width: root.size;
+    height: root.size;
+    image-fit: contain;
+}
+
+// Behaviour of every button: mouse, keyboard, focus ring and accessibility.
+export component Press inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <length> ring: root.border-radius;
+    in property <length> ring-gap: 3px;
+    in property <bool> checkable;
+    in property <bool> checked;
+    out property <bool> hover: touch.has-hover && root.enabled;
+    out property <bool> pressed: touch.pressed;
+    out property <bool> focused: keys.has-focus && keys.by-keyboard;
+    callback clicked();
+    callback arrow(int);
+    public function take-focus() {
+        keys.focus();
+    }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    keys := FocusScope {
+        property <bool> by-keyboard;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained(reason) => {
+            self.by-keyboard = reason == FocusReason.tab-navigation || (reason != FocusReason.pointer-click && Frame.keyboard);
+        }
+        key-pressed(event) => {
+            Frame.keyboard = true;
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.arrow(-1);
+            } else if event.text == Key.DownArrow {
+                root.arrow(1);
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            Frame.keyboard = false;
+            root.clicked();
+        }
+    }
+    @children
+    if root.focused: Rectangle {
+        x: -root.ring-gap - 3px;
+        y: -root.ring-gap - 3px;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 2 * self.y;
+        border-width: 3px;
+        border-color: Paint.gold;
+        border-radius: root.ring + root.ring-gap + 3px;
+    }
+}
+
+export component Primary inherits Press {
+    in property <string> text;
+    in property <length> size: 16px;
+    in property <length> inset: 25px;
+    in property <image> icon;
+    in property <bool> icon-after;
+    in property <length> gap: 14px;
+    label: root.text;
+    height: 48px;
+    min-width: row.preferred-width;
+    border-radius: 10px;
+    // A disabled button fades as a whole, so its text keeps the contrast.
+    background: !root.enabled ? Paint.gold.with-alpha(0.42) : root.hover ? Paint.gold-bright : Paint.gold;
+    property <color> tone: root.enabled ? Paint.gold-ink : #181717;
+    animate background { duration: Universe.still ? 0ms : 160ms; }
+    row := HorizontalLayout {
+        padding-left: root.inset;
+        padding-right: root.inset;
+        spacing: root.gap;
+        alignment: center;
+        if root.icon.width > 0 && !root.icon-after: VerticalLayout {
+            alignment: center;
+            Glyph {
+                size: 21px;
+                source: root.icon;
+                colorize: root.tone;
+            }
+        }
+        Words {
+            text: root.text;
+            color: root.tone;
+            font-size: root.size;
+            font-weight: 690;
+            tracking: root.size > 16px ? -0.02 : 0;
+        }
+        if root.icon.width > 0 && root.icon-after: VerticalLayout {
+            alignment: center;
+            Glyph {
+                source: root.icon;
+                colorize: root.tone;
+            }
+        }
+    }
+}
+
+export component Plain inherits Press {
+    in property <string> text;
+    in property <length> size: 16px;
+    in property <length> inset: 16px;
+    in property <color> tone: Paint.ink;
+    in property <color> tone-hover: Paint.teal;
+    in property <color> fill-hover: Paint.surface;
+    in property <image> icon;
+    in property <int> weight: 590;
+    label: root.text;
+    height: 44px;
+    min-width: row.preferred-width;
+    border-radius: 10px;
+    background: root.hover ? root.fill-hover : root.fill-hover.with-alpha(0);
+    opacity: root.enabled ? 1 : 0.42;
+    animate background { duration: Universe.still ? 0ms : 160ms; }
+    row := HorizontalLayout {
+        padding-left: root.inset;
+        padding-right: root.inset;
+        spacing: 11px;
+        alignment: center;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Glyph {
+                source: root.icon;
+                colorize: root.hover ? root.tone-hover : root.tone;
+            }
+        }
+        Words {
+            text: root.text;
+            color: root.hover ? root.tone-hover : root.tone;
+            font-size: root.size;
+            font-weight: root.weight;
+        }
+    }
+}
+
+export component TextLink inherits Plain {
+    size: 16px;
+    tone: Paint.teal;
+}
+
+export component RoundButton inherits Press {
+    in property <image> icon;
+    in property <length> size: 46px;
+    in property <length> icon-size: 21px;
+    in property <color> fill: #11101bb3;
+    in property <color> edge: #ffffff44;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    border-width: 1px;
+    background: root.fill;
+    border-color: root.hover ? Paint.gold : root.edge;
+    Glyph {
+        size: root.icon-size;
+        source: root.icon;
+        colorize: root.hover ? Paint.gold : Paint.ink;
+    }
+}
+
+export component Shadow inherits Rectangle {
+    in property <length> reach: 30px;
+    Image {
+        x: -root.reach;
+        y: -root.reach + 10px;
+        width: root.width + 2 * root.reach;
+        height: root.height + 2 * root.reach;
+        source: Universe.shadow;
+    }
+}
+
+export component Panel inherits Rectangle {
+    background: Paint.menu;
+    border-radius: 18px;
+    border-width: 1px;
+    border-color: #ffffff22;
+}
+
+export component Line inherits Rectangle {
+    height: 1px;
+    background: Paint.line;
+}
+
+export component Presence inherits HorizontalLayout {
+    in property <bool> known;
+    in property <string> count;
+    in property <string> spoken;
+    spacing: 7px;
+    accessible-role: text;
+    accessible-label: root.spoken;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: root.known ? #91e6bd : #aaa7b0;
+        }
+    }
+    Words {
+        text: root.known ? root.count : "—";
+        font-size: 14px;
+        font-weight: 620;
+        color: #e9fff7;
+    }
+}
+
+// Stops clicks from reaching whatever lies below.
+export component Shield inherits TouchArea {
+    callback outside();
+    clicked => {
+        root.outside();
+    }
+    scroll-event(event) => {
+        accept
+    }
+}

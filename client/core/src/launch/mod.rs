@@ -94,6 +94,58 @@ pub(crate) fn game_command(input: &LaunchInputs) -> Result<tokio::process::Comma
     Ok(command)
 }
 
+const QUICK_PLAY: &str = "--quickPlayMultiplayer";
+
+/// The world the player chose in the launcher.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JoinTarget {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+fn is_address(address: &str) -> bool {
+    !address.is_empty()
+        && !address.starts_with('-')
+        && address
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+}
+
+/// Opens the chosen world at once and names it for the in-game menu. An address
+/// set by the build itself wins in both places, so they never disagree.
+pub(crate) fn join_directly(
+    profile: &LaunchProfile,
+    extras: &mut LaunchExtras,
+    target: &JoinTarget,
+) {
+    use base64::Engine;
+    let mut arguments = profile.game_args.iter().chain(&extras.game_args);
+    let quick = arguments.any(|argument| argument.starts_with("--quickPlay"));
+    let mut target = target.clone();
+    if quick {
+        let mut arguments = profile.game_args.iter().chain(&extras.game_args);
+        arguments.find(|argument| *argument == QUICK_PLAY);
+        match arguments.next() {
+            Some(address) => target.address.clone_from(address),
+            None => return,
+        }
+    }
+    if !is_address(&target.address) {
+        return;
+    }
+    // Base64 keeps a Cyrillic name intact on a Windows command line.
+    if let Ok(json) = serde_json::to_vec(&target) {
+        let packed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        extras.jvm_args.push(format!("-Duniverse.target={packed}"));
+    }
+    if !quick {
+        extras
+            .game_args
+            .extend([QUICK_PLAY.to_string(), target.address]);
+    }
+}
+
 pub fn build_argv(input: &LaunchInputs) -> Vec<String> {
     let profile = input.profile;
     let sep = separator(&profile.os);
@@ -403,6 +455,57 @@ mod tests {
             jvm_tuning: tuning,
             extras,
             client_version: "0.1.0",
+        }
+    }
+
+    fn target(address: &str) -> JoinTarget {
+        JoinTarget {
+            id: "AEF".into(),
+            name: "Мир".into(),
+            address: address.into(),
+        }
+    }
+
+    fn named(extras: &LaunchExtras) -> serde_json::Value {
+        use base64::Engine;
+        let packed = extras.jvm_args[0]
+            .strip_prefix("-Duniverse.target=")
+            .unwrap();
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(packed)
+            .unwrap();
+        serde_json::from_slice(&json).unwrap()
+    }
+
+    #[test]
+    fn the_menu_and_quick_play_get_the_same_world() {
+        let mut extras = no_extras();
+        join_directly(&base_profile(), &mut extras, &target("127.0.0.1:25570"));
+        assert_eq!(extras.game_args, [QUICK_PLAY, "127.0.0.1:25570"]);
+        assert_eq!(
+            named(&extras),
+            serde_json::json!({"id": "AEF", "name": "Мир", "address": "127.0.0.1:25570"})
+        );
+    }
+
+    #[test]
+    fn an_address_of_the_build_wins_in_both_places() {
+        let mut extras = no_extras();
+        extras.game_args = vec![QUICK_PLAY.into(), "build.example".into()];
+        join_directly(&base_profile(), &mut extras, &target("other.example"));
+        assert_eq!(extras.game_args.len(), 2);
+        assert_eq!(named(&extras)["address"], "build.example");
+    }
+
+    #[test]
+    fn a_strange_address_never_reaches_the_command_line() {
+        for bad in ["", "--demo", "host name", "a;b"] {
+            let mut extras = no_extras();
+            join_directly(&base_profile(), &mut extras, &target(bad));
+            assert!(
+                extras.game_args.is_empty() && extras.jvm_args.is_empty(),
+                "{bad}"
+            );
         }
     }
 

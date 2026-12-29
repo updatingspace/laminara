@@ -1,21 +1,4 @@
-use chrono::{DateTime, Datelike, Local};
-
 const GROUP: char = '\u{a0}';
-const MONTHS: [&str; 12] = [
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-];
-
 pub fn count(value: i64) -> String {
     let digits = value.unsigned_abs().to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -94,14 +77,6 @@ pub fn time_left(seconds: f64) -> String {
         plural(hours, "час", "часа", "часов"),
         plural(rest, "минута", "минуты", "минут")
     )
-}
-
-pub fn news_date(unix_nanos: i64) -> String {
-    if unix_nanos == 0 {
-        return String::new();
-    }
-    let moment = DateTime::from_timestamp_nanos(unix_nanos).with_timezone(&Local);
-    format!("{} {}", moment.day(), MONTHS[moment.month0() as usize])
 }
 
 #[cfg(test)]

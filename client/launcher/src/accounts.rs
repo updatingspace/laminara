@@ -5,12 +5,6 @@ use std::sync::Arc;
 use crate::auth::AuthStatus;
 use crate::setup::AppState;
 
-pub struct AccountOptions {
-    pub multi_account: bool,
-    pub max_accounts: u32,
-    pub accounts: Vec<SelectedAccount>,
-}
-
 pub(crate) fn check_capacity(
     policy: &AccountPolicy,
     accounts: &[SelectedAccount],
@@ -21,23 +15,21 @@ pub(crate) fn check_capacity(
         && !accounts.iter().any(|account| account.uuid == uuid)
     {
         return Err(format!(
-            "Можно сохранить не больше {} аккаунтов. Удалите один из списка.",
+            "Можно сохранить не больше {} аккаунтов. Выйди из одного из них.",
             policy.max_accounts
         ));
     }
     Ok(())
 }
 
-pub(crate) async fn policy(state: &AppState) -> Result<AccountPolicy, String> {
-    let mut policy = state.core.account_policy().await.map_err(|_| {
-        "Не удалось получить настройки аккаунтов с сервера. Повторите позже.".to_string()
-    })?;
-    policy.max_accounts = if policy.multi_account {
-        policy.max_accounts.clamp(1, 20)
-    } else {
-        1
-    };
-    Ok(policy)
+const MOST_ACCOUNTS: u32 = 20;
+
+/// Each account is a separate confirmed login, so several are always allowed.
+pub(crate) fn policy() -> AccountPolicy {
+    AccountPolicy {
+        multi_account: true,
+        max_accounts: MOST_ACCOUNTS,
+    }
 }
 
 pub(crate) async fn require_idle(state: &AppState) -> Result<(), String> {
@@ -54,7 +46,7 @@ pub(crate) async fn forget(state: &AppState, uuid: &str) -> Result<(), String> {
             .await
             .map_err(|error| {
                 tracing::warn!("account secret removal failed: {error}");
-                "Не удалось удалить сохранённый вход из хранилища системы. Повторите позже."
+                "Не удалось удалить сохранённый вход из хранилища системы. Попробуй позже."
                     .to_string()
             })?;
     }
@@ -64,22 +56,9 @@ pub(crate) async fn forget(state: &AppState, uuid: &str) -> Result<(), String> {
         .map_err(|_| "Не удалось сохранить список аккаунтов".to_string())
 }
 
-pub async fn account_options(state: &AppState) -> Result<AccountOptions, String> {
-    let _operation = state.auth.operation.lock().await;
-    let policy = policy(state).await?;
-    Ok(AccountOptions {
-        multi_account: policy.multi_account,
-        max_accounts: policy.max_accounts,
-        accounts: state.core.saved_accounts(),
-    })
-}
-
 pub async fn switch_account(state: &Arc<AppState>, uuid: String) -> Result<AuthStatus, String> {
     let _operation = state.auth.operation.lock().await;
     require_idle(state).await?;
-    if !policy(state).await?.multi_account {
-        return Err("Сохранение нескольких аккаунтов отключено на сервере".into());
-    }
     if state.auth.status().uuid.as_deref() == Some(&uuid) {
         return Ok(state.auth.status());
     }

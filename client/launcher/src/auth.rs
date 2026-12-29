@@ -1,9 +1,10 @@
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::Mutex;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use keyring::Entry;
-use laminara_core::KEYRING_SERVICE as SERVICE;
 use laminara_core::account::GameSession;
 use laminara_core::secrets::{delete_password, read_password};
 use laminara_core::state::Account;
@@ -41,8 +42,150 @@ async fn load_secret(
     }
 }
 
+/// Where login secrets rest. Each application has its own name in the system
+/// store, so this launcher never touches logins of another one.
+#[derive(Clone)]
+pub enum Vault {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    System(String),
+    /// A file only this user of the computer can read. The macOS keychain ties
+    /// an entry to the exact build unless Apple has signed it, and asks for the
+    /// password of the computer after every update.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    File(Arc<SecretFile>),
+    /// For the demonstration build and tests: nothing outlives the process.
+    #[cfg_attr(not(any(test, feature = "demo")), allow(dead_code))]
+    Memory(Arc<Mutex<HashMap<String, String>>>),
+}
+
+pub struct SecretFile {
+    path: PathBuf,
+    turn: Mutex<()>,
+}
+
+impl SecretFile {
+    pub fn new(path: PathBuf) -> Self {
+        SecretFile {
+            path,
+            turn: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> Result<BTreeMap<String, String>, String> {
+        match std::fs::read(&self.path) {
+            Ok(text) => serde_json::from_slice(&Zeroizing::new(text))
+                .map_err(|_| "the login file is damaged".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn change(&self, edit: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut secrets = self.read().unwrap_or_else(|error| {
+            tracing::warn!(%error, "сохранённые входы не прочитались, начинаю заново");
+            BTreeMap::new()
+        });
+        edit(&mut secrets);
+        let text = Zeroizing::new(serde_json::to_vec(&secrets).map_err(|e| e.to_string())?);
+        self.write(&text).map_err(|error| error.to_string())
+    }
+
+    /// The draft is closed to others from its first byte.
+    fn write(&self, text: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let draft = self
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&draft);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&draft)?;
+        file.write_all(text)?;
+        file.sync_all()?;
+        std::fs::rename(&draft, &self.path)
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.read()?.remove(name))
+    }
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Vault::Memory(Arc::default())
+    }
+}
+
+impl Vault {
+    async fn store(&self, name: String, secret: String) -> Result<(), String> {
+        match self {
+            Vault::System(service) => {
+                let entry = Entry::new(service, &name).map_err(|e| e.to_string())?;
+                offload(move || entry.set_password(&secret).map_err(|e| e.to_string())).await
+            }
+            Vault::File(file) => {
+                let file = file.clone();
+                offload(move || {
+                    file.change(|secrets| {
+                        secrets.insert(name, secret);
+                    })
+                })
+                .await
+            }
+            Vault::Memory(map) => {
+                map.lock().unwrap().insert(name, secret);
+                Ok(())
+            }
+        }
+    }
+
+    async fn load(&self, name: String) -> Result<Option<String>, String> {
+        match self {
+            Vault::System(service) => {
+                let entry = Entry::new(service, &name).map_err(|e| e.to_string())?;
+                offload(move || read_password(entry)).await
+            }
+            Vault::File(file) => {
+                let file = file.clone();
+                offload(move || file.get(&name)).await
+            }
+            Vault::Memory(map) => Ok(map.lock().unwrap().get(&name).cloned()),
+        }
+    }
+
+    async fn delete(&self, name: String) -> Result<(), String> {
+        match self {
+            Vault::System(service) => {
+                let entry = Entry::new(service, &name).map_err(|e| e.to_string())?;
+                offload(move || delete_password(entry)).await
+            }
+            Vault::File(file) => {
+                let file = file.clone();
+                offload(move || {
+                    file.change(|secrets| {
+                        secrets.remove(&name);
+                    })
+                })
+                .await
+            }
+            Vault::Memory(map) => {
+                map.lock().unwrap().remove(&name);
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AuthManager {
+    vault: Vault,
     pub operation: tokio::sync::Mutex<()>,
     session: Mutex<Option<Session>>,
     generation: AtomicU64,
@@ -82,8 +225,19 @@ pub struct AuthStatus {
 }
 
 impl AuthManager {
-    fn entry(endpoint_id: &str, uuid: &str) -> Result<Entry, String> {
-        Entry::new(SERVICE, &format!("{endpoint_id}:{uuid}")).map_err(|e| e.to_string())
+    pub fn new(vault: Vault) -> Self {
+        AuthManager {
+            vault,
+            ..AuthManager::default()
+        }
+    }
+
+    fn entry(endpoint_id: &str, uuid: &str) -> String {
+        format!("{endpoint_id}:{uuid}")
+    }
+
+    fn game_entry(endpoint_id: &str, uuid: &str) -> String {
+        format!("{endpoint_id}:{uuid}:yggdrasil")
     }
 
     pub async fn store_refresh(
@@ -92,9 +246,9 @@ impl AuthManager {
         uuid: &str,
         refresh: &str,
     ) -> Result<(), String> {
-        let entry = Self::entry(endpoint_id, uuid)?;
-        let refresh = refresh.to_string();
-        offload(move || entry.set_password(&refresh).map_err(|e| e.to_string())).await
+        self.vault
+            .store(Self::entry(endpoint_id, uuid), refresh.into())
+            .await
     }
 
     pub async fn keep_refresh(&self, endpoint_id: &str, uuid: &str, refresh: &str) {
@@ -104,22 +258,16 @@ impl AuthManager {
     }
 
     pub async fn load_refresh(&self, endpoint_id: &str, uuid: &str) -> Option<String> {
-        let entry = Self::entry(endpoint_id, uuid).ok()?;
-        load_secret("refresh token", offload(move || read_password(entry))).await
-    }
-
-    pub async fn clear_account(&self, endpoint_id: &str, uuid: &str) -> Result<(), String> {
-        let refresh = Self::entry(endpoint_id, uuid)?;
-        let game = Self::game_entry(endpoint_id, uuid)?;
-        offload(move || {
-            delete_password(refresh)?;
-            delete_password(game)
-        })
+        load_secret(
+            "refresh token",
+            self.vault.load(Self::entry(endpoint_id, uuid)),
+        )
         .await
     }
 
-    fn game_entry(endpoint_id: &str, uuid: &str) -> Result<Entry, String> {
-        Entry::new(SERVICE, &format!("{endpoint_id}:{uuid}:yggdrasil")).map_err(|e| e.to_string())
+    pub async fn clear_account(&self, endpoint_id: &str, uuid: &str) -> Result<(), String> {
+        self.vault.delete(Self::entry(endpoint_id, uuid)).await?;
+        self.vault.delete(Self::game_entry(endpoint_id, uuid)).await
     }
 
     pub async fn store_game(
@@ -129,16 +277,30 @@ impl AuthManager {
         access: &str,
         client: &str,
     ) -> Result<(), String> {
-        let entry = Self::game_entry(endpoint_id, uuid)?;
-        let secret = format!("{access}\n{client}");
-        offload(move || entry.set_password(&secret).map_err(|e| e.to_string())).await
+        self.vault
+            .store(
+                Self::game_entry(endpoint_id, uuid),
+                format!("{access}\n{client}"),
+            )
+            .await
     }
 
     pub async fn load_game(&self, endpoint_id: &str, uuid: &str) -> Option<(String, String)> {
-        let entry = Self::game_entry(endpoint_id, uuid).ok()?;
-        let raw = load_secret("game session secret", offload(move || read_password(entry))).await?;
+        let raw = load_secret(
+            "game session secret",
+            self.vault.load(Self::game_entry(endpoint_id, uuid)),
+        )
+        .await?;
         let (access, client) = raw.split_once('\n')?;
         Some((access.to_string(), client.to_string()))
+    }
+
+    pub fn access(&self) -> Option<String> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|session| session.access.to_string())
     }
 
     pub fn set_session(&self, session: Session) -> u64 {
@@ -207,6 +369,64 @@ impl AuthManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn leaving_one_account_keeps_the_secrets_of_another() {
+        let auth = AuthManager::default();
+        for uuid in ["alice", "bob"] {
+            auth.store_refresh("main", uuid, uuid).await.unwrap();
+            auth.store_game("main", uuid, "game", "client")
+                .await
+                .unwrap();
+        }
+        auth.clear_account("main", "alice").await.unwrap();
+        assert!(auth.load_refresh("main", "alice").await.is_none());
+        assert!(auth.load_game("main", "alice").await.is_none());
+        assert_eq!(
+            auth.load_refresh("main", "bob").await.as_deref(),
+            Some("bob")
+        );
+        assert!(auth.load_game("main", "bob").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_login_file_is_private_and_outlives_the_launcher() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("logins.json");
+        let open = || AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
+        let auth = open();
+        assert!(auth.load_refresh("main", "alice").await.is_none());
+        for uuid in ["alice", "bob"] {
+            auth.store_refresh("main", uuid, uuid).await.unwrap();
+        }
+        auth.store_game("main", "bob", "game", "client")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let again = open();
+        again.clear_account("main", "alice").await.unwrap();
+        assert!(again.load_refresh("main", "alice").await.is_none());
+        assert_eq!(
+            again.load_refresh("main", "bob").await.as_deref(),
+            Some("bob")
+        );
+        assert!(again.load_game("main", "bob").await.is_some());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        // A damaged file costs a new sign-in, not the launcher.
+        std::fs::write(&path, b"{").unwrap();
+        assert!(again.load_refresh("main", "bob").await.is_none());
+        again.store_refresh("main", "bob", "new").await.unwrap();
+        assert_eq!(
+            again.load_refresh("main", "bob").await.as_deref(),
+            Some("new")
+        );
+    }
 
     fn core(path: &std::path::Path) -> laminara_core::Core {
         let config = serde_json::from_value(serde_json::json!({

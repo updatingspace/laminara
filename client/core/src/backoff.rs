@@ -20,7 +20,10 @@ mod tests {
             let step = Duration::from_secs(step);
             for _ in 0..50 {
                 let pause = pause(attempt, first, longest);
-                assert!(pause >= step / 2 && pause <= step, "attempt {attempt}: {pause:?}");
+                assert!(
+                    pause >= step / 2 && pause <= step,
+                    "attempt {attempt}: {pause:?}"
+                );
             }
         }
     }

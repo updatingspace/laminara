@@ -1,0 +1,167 @@
+import { Theme, Media, LogPick, Store, Phase, Universe, Page } from "@laminara/contract.slint";
+import { Modal } from "@laminara-default/modal.slint";
+import { CrashDialog } from "@laminara-default/dialogs.slint";
+import { Viewport } from "@laminara-default/atoms.slint";
+import "@laminara-default/assets/fonts/Inter.ttf";
+import "@laminara-default/assets/fonts/JetBrainsMono.ttf";
+import "@laminara-default/assets/fonts/InterTabular.ttf";
+import { Paint, Frame } from "base.slint";
+import { Header, AccountLayer } from "header.slint";
+import { HomeBackdrop, HomePage } from "home.slint";
+import { WelcomePage } from "welcome.slint";
+import { SettingsPage } from "settings.slint";
+import { ProfilePage } from "profile.slint";
+import { MessageSheet, CareSheet, ErrorNote, Opening } from "layers.slint";
+
+export { LoaderWindow } from "loader.slint";
+export { ConsoleWindow } from "@laminara-default/console.slint";
+export * from "@laminara/contract.slint";
+
+export component MainWindow inherits Window {
+    property <bool> opening: Store.phase == Phase.connecting;
+    property <bool> covered: Universe.dialog-open || Universe.care-open || Store.crash-open;
+    title: Media.title;
+    icon: @image-url("icons/orbit.svg");
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 810px;
+    min-height: 620px;
+    background: Paint.bg;
+    default-font-family: Platform.os == OperatingSystemType.macos ? "System Font" : Platform.os == OperatingSystemType.windows ? "Segoe UI" : "Inter Variable";
+
+    sans := Text {
+        visible: false;
+        font-size: 100px;
+    }
+    serif := Text {
+        visible: false;
+        font-size: 100px;
+        font-family: Paint.serif;
+    }
+
+    init => {
+        Paint.sans-line = (sans.font-metrics.ascent - sans.font-metrics.descent) / 100px;
+        Paint.serif-line = (serif.font-metrics.ascent - serif.font-metrics.descent) / 100px;
+        root.measure();
+        keys.focus();
+    }
+    changed width => {
+        root.measure();
+    }
+    changed height => {
+        root.measure();
+    }
+    function measure() {
+        Frame.width = root.width;
+        Frame.height = root.height;
+        Viewport.width = root.width;
+        Viewport.height = root.height;
+        Universe.resized(root.width, root.height);
+    }
+    public function refocus() {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(event) => {
+            Frame.keyboard = true;
+            reject
+        }
+        key-pressed(event) => {
+            if event.modifiers.control && Store.crash-open && LogPick.anchor >= 0 && (event.text == "c" || event.text == "с") {
+                LogPick.copy();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if Store.crash-open {
+                    Store.dismiss-crash();
+                } else if Universe.dialog-open {
+                    Universe.close-dialog();
+                } else if Universe.care-open {
+                    Universe.close-care();
+                } else if Universe.accounts-open {
+                    Universe.close-accounts();
+                    header.focus-switch();
+                } else if Universe.worlds-open || Universe.notice-open {
+                    Universe.worlds-open = false;
+                    Universe.notice-open = false;
+                    keys.focus();
+                } else if Universe.page == Page.welcome {
+                    Universe.cancel-login();
+                } else if Universe.page == Page.profile && Universe.editing {
+                    Universe.cancel-skin();
+                }
+                return accept;
+            }
+            if Universe.page == Page.home && !root.covered && !Universe.accounts-open && !Universe.worlds-open && !Universe.notice-open && !event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta {
+                if event.text == Key.LeftArrow {
+                    Universe.step-photo(-1);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    Universe.step-photo(1);
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        if Universe.page == Page.welcome && !root.opening: Image {
+            width: 100%;
+            height: 100%;
+            source: Universe.backdrop;
+            image-fit: fill;
+        }
+        if Universe.page == Page.home && !root.opening: HomeBackdrop {
+            width: 100%;
+            height: 100%;
+        }
+        if root.opening: Opening { }
+
+        if !root.opening && Universe.page == Page.home: HomePage {
+            y: Frame.header;
+            height: root.height - Frame.header;
+        }
+        if !root.opening && Universe.page == Page.welcome: WelcomePage {
+            y: Frame.header;
+            height: root.height - Frame.header;
+        }
+        if !root.opening && Universe.page == Page.settings: SettingsPage {
+            y: Frame.header;
+            height: root.height - Frame.header;
+        }
+        if !root.opening && Universe.page == Page.profile: ProfilePage {
+            y: Frame.header;
+            height: root.height - Frame.header;
+        }
+        header := Header {
+            y: 0;
+            visible: !root.opening;
+        }
+        if Universe.accounts-open: AccountLayer {
+            width: 100%;
+            height: 100%;
+        }
+
+        if !root.opening && Store.error-shown && Universe.page != Page.welcome: ErrorNote {
+            x: (parent.width - self.width) / 2;
+            y: root.height - self.height - 116px;
+        }
+        if Universe.care-open: CareSheet {
+            width: 100%;
+            height: 100%;
+        }
+        if Universe.dialog-open: MessageSheet {
+            width: 100%;
+            height: 100%;
+        }
+        Modal {
+            open: Store.crash-open;
+            compact: false;
+            close => {
+                Store.dismiss-crash();
+            }
+            CrashDialog { }
+        }
+    }
+}

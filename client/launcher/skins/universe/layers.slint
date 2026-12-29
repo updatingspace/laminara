@@ -1,0 +1,252 @@
+import { Universe, Store, Phase, Report } from "@laminara/contract.slint";
+import { Paint, Frame, Words, Paragraph, Glyph, Press, Plain, Primary, TextLink, Panel, Shadow, Shield, Line } from "base.slint";
+import { SwitchRow } from "settings.slint";
+
+component Sheet inherits Rectangle {
+    in property <string> title;
+    in property <length> wide: 440px;
+    callback close();
+    background: #070a10cb;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    Shield {
+        outside => {
+            root.close();
+        }
+    }
+    box := Rectangle {
+        width: min(root.wide, root.width * 0.92);
+        height: body.preferred-height;
+        Shadow { }
+        Shield { }
+        Panel {
+            background: Paint.surface;
+            border-radius: 20px;
+            border-color: Paint.line;
+        }
+        body := VerticalLayout {
+            padding: 33px;
+            Words {
+                text: root.title;
+                font-family: Paint.serif;
+                font-size: 26px;
+                leading: 1.2;
+                tracking: -0.04;
+                wrap: word-wrap;
+            }
+            @children
+        }
+        shut := Press {
+            x: parent.width - 53px;
+            y: 9px;
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            ring-gap: -3px;
+            label: "Закрыть";
+            init => {
+                self.take-focus();
+            }
+            clicked => {
+                root.close();
+            }
+            Glyph {
+                size: 14px;
+                source: @image-url("icons/close.svg");
+                colorize: shut.hover ? Paint.teal : Paint.ink;
+            }
+        }
+    }
+}
+
+component SheetAction inherits Press {
+    in property <string> text;
+    label: root.text;
+    height: 47px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.hover ? Paint.teal : Paint.line;
+    background: #2f3440;
+    ring-gap: 1px;
+    Words {
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.text;
+        overflow: elide;
+        font-weight: 590;
+        color: root.hover ? Paint.teal : Paint.ink;
+    }
+}
+
+export component MessageSheet inherits Sheet {
+    title: Universe.dialog-title;
+    close => {
+        Universe.close-dialog();
+    }
+    Rectangle {
+        height: 12px;
+    }
+    Paragraph {
+        text: Universe.dialog-text;
+        font-size: 14px;
+        leading: 1.5;
+        tint: Paint.dim;
+    }
+    if Universe.dialog-action != "": VerticalLayout {
+        padding-top: 22px;
+        spacing: 10px;
+        SheetAction {
+            text: Universe.dialog-action;
+            clicked => {
+                Universe.dialog-act();
+            }
+        }
+        if Universe.dialog-second != "": SheetAction {
+            text: Universe.dialog-second;
+            clicked => {
+                Universe.dialog-act-second();
+            }
+        }
+    }
+}
+
+export component CareSheet inherits Sheet {
+    title: "Файлы и диагностика";
+    wide: 520px;
+    close => {
+        Universe.close-care();
+    }
+    Rectangle {
+        height: 14px;
+    }
+    SwitchRow {
+        title: "Показывать журнал игры";
+        on: Universe.game-console;
+        clicked => {
+            Universe.flip-console();
+        }
+    }
+    Line { }
+    Rectangle {
+        height: 12px;
+    }
+    Words {
+        text: "Папка с играми";
+        font-size: 14px;
+        color: Paint.dim;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Words {
+            horizontal-stretch: 1;
+            preferred-width: 10px;
+            text: Universe.install-dir;
+            font-size: 14px;
+            overflow: elide;
+        }
+        TextLink {
+            text: "Изменить";
+            size: 14px;
+            inset: 8px;
+            clicked => {
+                Universe.pick-install-dir();
+            }
+        }
+    }
+    Rectangle {
+        height: 12px;
+    }
+    VerticalLayout {
+        spacing: 10px;
+        SheetAction {
+            text: "Проверить файлы и докачать недостающие";
+            enabled: Store.phase == Phase.home && Universe.has-world && !Universe.demo;
+            opacity: self.enabled ? 1 : 0.42;
+            clicked => {
+                Universe.check-files();
+            }
+        }
+        SheetAction {
+            text: "Удалить загрузки, которые больше не нужны";
+            enabled: Store.phase == Phase.home;
+            opacity: self.enabled ? 1 : 0.42;
+            clicked => {
+                Universe.tidy();
+            }
+        }
+        SheetAction {
+            text: "Открыть журнал лаунчера";
+            clicked => {
+                Store.open-launcher-logs();
+            }
+        }
+    }
+    if Universe.care-status != "": Paragraph {
+        text: Universe.care-status;
+        font-size: 14px;
+        tint: Paint.dim;
+    }
+}
+
+export component ErrorNote inherits Rectangle {
+    width: min(460px, Frame.inner);
+    height: body.preferred-height;
+    Shadow { }
+    Shield { }
+    Panel {
+        accessible-role: groupbox;
+        accessible-label: "Ошибка";
+    }
+    body := VerticalLayout {
+        padding: 18px;
+        padding-bottom: 10px;
+        Paragraph {
+            tint: Paint.ink;
+            text: Store.error-message;
+            font-size: 15px;
+            leading: 1.5;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 4px;
+            Plain {
+                text: "Закрыть";
+                size: 14px;
+                tone: Paint.dim;
+                clicked => {
+                    Store.dismiss-error();
+                }
+            }
+            if Store.error-retry: TextLink {
+                text: "Повторить";
+                size: 14px;
+                clicked => {
+                    Store.retry();
+                }
+            }
+        }
+    }
+}
+
+// Restores the last login after the start window has confirmed the version.
+export component Opening inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        spacing: 18px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                width: 94px;
+                height: 75px;
+                source: @image-url("icons/orbit.svg");
+                colorize: Paint.gold;
+            }
+        }
+        Words {
+            horizontal-alignment: center;
+            text: "Открываем миры…";
+            color: Paint.dim;
+            accessible-role: text;
+        }
+    }
+}

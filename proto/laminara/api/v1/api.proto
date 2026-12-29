@@ -102,6 +102,7 @@ message GetNewsResponse {
 message CheckUpdateRequest {
   string current_version = 1;
   laminara.core.v1.Platform platform = 2;
+  string channel = 3; // stable or preview. Empty requests from 2.7.0 select stable.
 }
 
 message CheckUpdateResponse {

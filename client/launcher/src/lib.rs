@@ -7,11 +7,14 @@ mod format;
 mod logging;
 pub mod media;
 pub mod motion;
+pub mod preload;
 mod runtime;
+mod service;
 mod setup;
 mod ui;
+pub mod universe;
 
-pub use ui::scene;
+pub use ui::{loader, scene};
 
 use std::sync::Arc;
 
@@ -24,8 +27,9 @@ pub fn run() {
     let log_dir = data_dir.map(|dir| logging::log_dir(&dir));
     let _log_guard = log_dir.as_ref().and_then(|dir| logging::init(dir));
     tracing::info!(
-        version = env!("LAMINARA_VERSION"),
-        "Laminara launcher starting"
+        version = preload::VERSION,
+        engine = env!("LAMINARA_VERSION"),
+        "launcher starting"
     );
 
     let state = {
@@ -44,10 +48,9 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    laminara_core::update::swap::cleanup_stale(&laminara_core::update::detect());
     tracing::info!("launcher initialised");
 
-    if let Err(error) = ui::run(state) {
+    if let Err(error) = ui::loader::run(state) {
         tracing::error!(%error, "окно лаунчера не открылось");
         std::process::exit(1);
     }

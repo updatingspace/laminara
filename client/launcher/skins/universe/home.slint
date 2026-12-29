@@ -1,0 +1,651 @@
+import { Universe, Page, World, Store, Phase, Media } from "@laminara/contract.slint";
+import { Paint, Frame, Words, Paragraph, Title, Glyph, Press, Plain, Primary, RoundButton, TextLink, Panel, Shadow, Line, Presence, Shield } from "base.slint";
+
+component SceneIcon inherits Image {
+    in property <int> kind;
+    source: root.kind == 0 ? @image-url("icons/scene-sunset.svg") : root.kind == 1 ? @image-url("icons/scene-finik.svg") : root.kind == 2 ? @image-url("icons/scene-hall.svg") : root.kind == 3 ? @image-url("icons/scene-ice.svg") : root.kind == 4 ? @image-url("icons/scene-winter.svg") : root.kind == 5 ? @image-url("icons/scene-eclipse.svg") : @image-url("icons/scene-photo.svg");
+}
+
+component GalleryButton inherits Press {
+    in property <int> kind;
+    in property <bool> current;
+    property <bool> raised: root.current || root.hover || root.focused;
+    property <float> phase: 1;
+    // The hop: up to nine pixels, a dip, then rest four pixels above the line.
+    property <length> hop: root.phase < 0.45 ? -9px * root.phase / 0.45 : root.phase < 0.78 ? -9px + 6px * (root.phase - 0.45) / 0.33 : -3px - 1px * (root.phase - 0.78) / 0.22;
+    property <length> lift: root.current ? root.hop : root.raised ? -4px : 0px;
+    property <length> side: root.raised ? 36px : 31px;
+    ring-gap: -3px;
+    border-radius: 10px;
+    checkable: true;
+    checked: root.current;
+    animate side { duration: Universe.still ? 0ms : 190ms; easing: ease-out; }
+    states [
+        hopping when root.current: {
+            phase: 1;
+            in {
+                animate phase { duration: Universe.still ? 0ms : 360ms; easing: ease-out; }
+            }
+        }
+        resting when !root.current: {
+            phase: 0;
+        }
+    ]
+    SceneIcon {
+        kind: root.kind;
+        width: root.side;
+        height: root.side;
+        y: (parent.height - self.height) / 2 + root.lift;
+        opacity: root.raised ? 1 : 0.78;
+    }
+    if root.current: Rectangle {
+        y: parent.height - 5px;
+        width: 18px;
+        height: 3px;
+        border-radius: 2px;
+        background: Paint.gold;
+    }
+}
+
+component WorldRow inherits Rectangle {
+    in property <World> world;
+    in property <bool> first;
+    height: 62px;
+    border-radius: 10px;
+    background: root.world.current ? #ffda9112 : transparent;
+    init => {
+        if root.world.current {
+            pick.take-focus();
+        }
+    }
+    pick := Press {
+        x: 0;
+        width: parent.width - 42px;
+        border-radius: 10px;
+        ring-gap: -3px;
+        label: root.world.name + ". " + root.world.detail + ". " + root.world.spoken;
+        checkable: true;
+        checked: root.world.current;
+        clicked => {
+            Universe.choose-world(root.world.id);
+        }
+        Words {
+            x: 12px;
+            y: 10px;
+            width: parent.width - 86px;
+            text: root.world.name;
+            overflow: elide;
+            font-weight: 590;
+            color: root.world.current || pick.hover ? Paint.gold : Paint.ink;
+        }
+        Words {
+            x: 12px;
+            y: 33px;
+            width: parent.width - 24px;
+            text: root.world.detail;
+            overflow: elide;
+            font-size: 13px;
+            color: #d4cbdd;
+        }
+        Presence {
+            x: parent.width - 12px - self.preferred-width;
+            y: 10px;
+            width: self.preferred-width;
+            height: 23px;
+            known: root.world.known;
+            count: root.world.online;
+            spoken: root.world.spoken;
+        }
+    }
+    info := Press {
+        x: parent.width - 42px;
+        width: 42px;
+        height: 44px;
+        border-radius: 21px;
+        ring-gap: -3px;
+        label: "Подробнее · " + root.world.name;
+        clicked => {
+            Universe.about-world(root.world.id);
+        }
+        Rectangle {
+            width: 19px;
+            height: 19px;
+            border-radius: 9.5px;
+            border-width: 1.5px;
+            border-color: info.hover ? Paint.teal : #d4cbdd;
+            Words {
+                text: "i";
+                font-family: Paint.serif;
+                font-size: 14px;
+                font-weight: 640;
+                leading: 1;
+                color: info.hover ? Paint.teal : #d4cbdd;
+            }
+        }
+    }
+}
+
+component WorldMenu inherits Rectangle {
+    property <length> list: min(Universe.worlds.length * 62px, Frame.height * 0.42);
+    width: 294px;
+    height: 44px + root.list + 10px;
+    Shadow { }
+    Shield { }
+    Panel {
+        Words {
+            x: 20px;
+            y: 14px;
+            text: "Серверы";
+            font-size: 14px;
+            color: Paint.dim;
+        }
+        Flickable {
+            x: 10px;
+            y: 44px;
+            width: parent.width - 20px;
+            height: root.list;
+            content-height: Universe.worlds.length * 62px;
+            for world[index] in Universe.worlds: WorldRow {
+                x: 0;
+                y: index * 62px;
+                width: parent.width;
+                world: world;
+                first: index == 0;
+            }
+        }
+    }
+}
+
+component NoticeCard inherits Rectangle {
+    width: 320px;
+    height: text.preferred-height + (Universe.notice-note == "" ? 71px : 101px);
+    Shadow { }
+    Shield { }
+    Panel {
+        background: #201e29fa;
+        Words {
+            x: 20px;
+            y: 12px;
+            height: 32px;
+            text: Universe.world.name;
+            font-size: 15px;
+            font-weight: 640;
+            color: Paint.gold;
+        }
+        close := Press {
+            x: parent.width - 45px;
+            y: 12px;
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            ring-gap: -2px;
+            label: "Закрыть объявление";
+            init => {
+                self.take-focus();
+            }
+            clicked => {
+                Universe.notice-open = false;
+            }
+            Glyph {
+                size: 14px;
+                source: @image-url("icons/close.svg");
+                colorize: close.hover ? Paint.teal : #ddd6e2;
+            }
+        }
+        text := Words {
+            x: 20px;
+            y: 52px;
+            width: parent.width - 40px;
+            text: Universe.notice-text;
+            font-size: 15px;
+            leading: 1.5;
+            wrap: word-wrap;
+        }
+        if Universe.notice-note != "": Words {
+            x: 20px;
+            y: 52px + text.preferred-height + 12px;
+            width: parent.width - 40px;
+            text: Universe.notice-note;
+            font-size: 13px;
+            color: #c5bdce;
+        }
+    }
+}
+
+component Notice inherits Press {
+    label: Universe.notice-title + ". " + Universe.notice-when;
+    width: row.preferred-width;
+    height: 32px;
+    border-radius: 8px;
+    clicked => {
+        Universe.notice-open = !Universe.notice-open;
+    }
+    Rectangle {
+        x: -24px;
+        width: parent.width + 48px;
+        height: parent.height + 16px;
+        background: @linear-gradient(90deg, #07061300 0%, #070613a8 18%, #070613a8 82%, #07061300 100%);
+        border-radius: 24px;
+    }
+    row := HorizontalLayout {
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Glyph {
+                size: 16px;
+                source: @image-url("icons/bell.svg");
+            }
+        }
+        HorizontalLayout {
+            Words {
+                text: Universe.notice-title;
+                font-size: 13px;
+                font-weight: 640;
+                color: #ffdc99;
+            }
+            if Universe.notice-when != "": Words {
+                text: "  ·  " + Universe.notice-when;
+                font-size: 13px;
+                font-weight: 590;
+                color: root.hover ? #ffdc99 : #fff4df;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Glyph {
+                size: 14px;
+                source: Universe.notice-open ? @image-url("icons/chevron.svg") : @image-url("icons/chevron-up.svg");
+                colorize: #fff4df;
+            }
+        }
+    }
+}
+
+component Selector inherits Press {
+    label: Universe.has-world ? "Выбрать сервер. " + Universe.world.name + ". " + Universe.world.spoken : "Нет доступных серверов";
+    enabled: Universe.has-world;
+    width: row.preferred-width;
+    height: 46px;
+    border-radius: 23px;
+    background: #11101bb3;
+    border-width: 1px;
+    border-color: #ffffff44;
+    property <color> tone: Universe.worlds-open || root.hover ? Paint.gold : Paint.ink;
+    clicked => {
+        Universe.notice-open = false;
+        Universe.worlds-open = !Universe.worlds-open;
+    }
+    row := HorizontalLayout {
+        padding-left: 15px;
+        padding-right: 15px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Glyph {
+                size: 21px;
+                source: @image-url("icons/grass.svg");
+            }
+        }
+        Words {
+            text: Universe.has-world ? Universe.world.name : "Нет серверов";
+            font-size: 15px;
+            font-weight: 640;
+            color: root.tone;
+        }
+        if Universe.has-world: HorizontalLayout {
+            padding-left: 3px;
+            spacing: 13px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 1px;
+                    height: 17px;
+                    background: #ffffff33;
+                }
+            }
+            Presence {
+                known: Universe.world.known;
+                count: Universe.world.online;
+                spoken: Universe.world.spoken;
+            }
+        }
+        if Universe.has-world: VerticalLayout {
+            alignment: center;
+            Glyph {
+                size: 15px;
+                source: Universe.worlds-open ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron.svg");
+                colorize: root.tone;
+            }
+        }
+    }
+}
+
+component Working inherits Rectangle {
+    height: 58px;
+    property <length> wide: min(root.width, 380px);
+    Words {
+        x: 0;
+        y: 0;
+        width: root.wide - 100px;
+        text: Store.cancelling ? "Останавливаем…" : Store.sync-stage;
+        overflow: elide;
+        font-size: 17px;
+        font-weight: 690;
+    }
+    if Store.sync-cancellable: Plain {
+        x: root.wide - self.width + 10px;
+        y: -10px;
+        width: self.min-width;
+        text: "Отмена";
+        inset: 10px;
+        size: 15px;
+        tone: Paint.dim;
+        enabled: !Store.cancelling;
+        clicked => {
+            Store.cancel-sync();
+        }
+    }
+    Rectangle {
+        x: 0;
+        y: 32px;
+        width: root.wide;
+        height: 6px;
+        border-radius: 3px;
+        background: Paint.line;
+        accessible-role: progress-indicator;
+        accessible-label: Store.sync-stage;
+        accessible-value: round(Store.sync-fraction * 100) + "%";
+        Rectangle {
+            x: 0;
+            width: max(6px, parent.width * Store.sync-fraction);
+            border-radius: 3px;
+            background: Paint.gold;
+        }
+    }
+    Words {
+        x: 0;
+        y: 43px;
+        width: root.wide;
+        overflow: elide;
+        text: Store.sync-amount + (Store.sync-speed == "" ? "" : "  ·  " + Store.sync-speed) + (Store.sync-left == "" ? "" : "  ·  " + Store.sync-left);
+        font-size: 13px;
+        color: Paint.dim;
+    }
+}
+
+component Running inherits HorizontalLayout {
+    height: 58px;
+    alignment: start;
+    spacing: 8px;
+    Words {
+        text: "Игра запущена";
+        font-size: 17px;
+        font-weight: 690;
+        color: Paint.gold;
+    }
+    VerticalLayout {
+        alignment: center;
+        padding-left: 12px;
+        Plain {
+            text: "Журнал";
+            size: 15px;
+            inset: 12px;
+            tone: Paint.dim;
+            clicked => {
+                Store.open-console();
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Plain {
+            text: "Завершить";
+            size: 15px;
+            inset: 12px;
+            tone: Paint.dim;
+            clicked => {
+                Universe.stop-game();
+            }
+        }
+    }
+}
+
+export component HomeBackdrop inherits Rectangle {
+    background: Universe.photo.shade;
+    Image {
+        width: 100%;
+        height: 100%;
+        source: Universe.backdrop-empty;
+        image-fit: fill;
+    }
+    for turn in [Universe.backdrop-turn]: Image {
+        width: root.width;
+        height: root.height;
+        source: Universe.backdrop;
+        image-fit: fill;
+        opacity: Universe.still ? 1 : 0.55;
+        animate opacity { duration: 240ms; easing: ease-out; }
+        init => {
+            self.opacity = 1;
+        }
+    }
+    // The photo waits for the button to come up before it turns.
+    TouchArea {
+        property <length> from-x;
+        property <length> from-y;
+        property <bool> live;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                self.from-x = self.mouse-x;
+                self.from-y = self.mouse-y;
+                self.live = true;
+            } else if event.kind == PointerEventKind.cancel {
+                self.live = false;
+            } else if event.kind == PointerEventKind.up && self.live {
+                self.live = false;
+                if abs(self.mouse-x - self.from-x) > 35px && abs(self.mouse-x - self.from-x) > abs(self.mouse-y - self.from-y) {
+                    Universe.step-photo(self.mouse-x < self.from-x ? 1 : -1);
+                }
+            }
+        }
+    }
+}
+
+export component HomePage inherits Rectangle {
+    property <length> top: Frame.lower ? 10px : 22px;
+    property <length> bottom: Frame.lower ? 92px : clamp(Frame.height * 0.15, 104px, 172px);
+    property <length> gap: clamp(Frame.height * 0.03, 12px, 35px);
+    property <length> title-size: clamp(min(Frame.width * 0.075, Frame.height * 0.12), 58px, 144px);
+    property <length> story-size: clamp(Frame.width * 0.014, 16px, 21px);
+    property <length> story-room: root.story-size * (Frame.narrow ? 6 : 4.5);
+    property <length> play-gap: Frame.lower ? 22px : clamp(Frame.height * 0.05, 20px, 58px);
+    property <length> play-height: Frame.lower ? 54px : 58px;
+    property <length> total: 16px + 2 * root.gap + root.title-size * 1.98 + root.story-room + root.play-gap + root.play-height;
+    property <length> start: root.top + max(0px, (root.height - root.top - root.bottom - root.total) / 2);
+    property <length> title-y: root.start + 16px + root.gap;
+    property <length> story-y: root.title-y + root.title-size * 1.98 + root.gap;
+    property <length> play-y: root.story-y + root.story-room + root.play-gap;
+    public function focus-worlds() {
+        selector.take-focus();
+    }
+
+    if Universe.photo.date != "": Rectangle {
+        x: Frame.margin;
+        y: root.start;
+        height: 16px;
+        width: 400px;
+        Image {
+            x: 0;
+            width: 37px;
+            height: 16px;
+            source: @image-url("icons/spark.svg");
+            colorize: Universe.photo.sun;
+        }
+        Words {
+            x: 49px;
+            text: Universe.photo.date.to-uppercase();
+            font-size: 11px;
+            font-weight: 720;
+            tracking: 0.17;
+            color: Universe.photo.sun;
+        }
+    }
+    if Universe.photo.second != "": Title {
+        x: Frame.margin;
+        y: root.title-y;
+        text: Universe.photo.first;
+        font-size: root.title-size;
+        leading: 0.99;
+        tracking: -0.037;
+    }
+    if Universe.photo.second != "": Title {
+        x: Frame.margin;
+        y: root.title-y + root.title-size * 0.99;
+        text: Universe.photo.second;
+        italic: true;
+        font-size: root.title-size;
+        leading: 0.99;
+        tracking: -0.037;
+        tint: Universe.photo.sun;
+    }
+    if Universe.photo.second == "": Words {
+        x: Frame.margin;
+        y: root.title-y;
+        width: Frame.width * 0.49;
+        height: root.title-size * 1.98;
+        text: Universe.photo.first;
+        wrap: word-wrap;
+        overflow: elide;
+        font-family: Paint.serif;
+        font-size: root.title-size * 0.75;
+        font-weight: 400;
+        leading: 1.05;
+        tracking: -0.037;
+    }
+    Words {
+        x: Frame.margin;
+        y: root.story-y;
+        width: Frame.narrow ? Frame.width * 0.38 : min(Frame.width * 0.49, root.story-size * 22.6);
+        text: Universe.photo.story;
+        font-size: root.story-size;
+        leading: 1.5;
+        tracking: -0.012;
+        wrap: word-wrap;
+        vertical-alignment: TextVerticalAlignment.top;
+        color: #f5ebe1;
+    }
+
+    if Store.phase == Phase.home && Universe.has-world: play := Primary {
+        x: Frame.margin;
+        y: root.play-y;
+        width: self.min-width;
+        height: root.play-height;
+        border-radius: self.height / 2;
+        inset: 34px;
+        size: 17px;
+        text: Universe.play-label;
+        icon: @image-url("icons/plane.svg");
+        enabled: !Store.busy;
+        clicked => {
+            Store.play();
+        }
+    }
+    if Store.phase == Phase.home && !Universe.has-world: HorizontalLayout {
+        x: Frame.margin;
+        y: root.play-y;
+        width: min(Frame.width * 0.49, 460px);
+        height: root.play-height;
+        spacing: 12px;
+        Paragraph {
+            horizontal-stretch: 1;
+            text: Universe.catalogue-trouble == "" ? "Для этого аккаунта пока нет доступных миров." : Universe.catalogue-trouble;
+            font-size: 15px;
+            tint: #f5ebe1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Primary {
+                text: "Повторить";
+                border-radius: 24px;
+                enabled: !Store.busy;
+                clicked => {
+                    Universe.reload-worlds();
+                }
+            }
+        }
+    }
+    if Store.phase == Phase.syncing: Working {
+        x: Frame.margin;
+        y: root.play-y;
+        width: Frame.width * 0.45;
+    }
+    if Store.phase == Phase.running: Running {
+        x: Frame.margin;
+        y: root.play-y;
+    }
+
+    // Album navigation
+    if true: Rectangle {
+        property <length> cell: clamp(Frame.width * 0.047, 48px, 68px);
+        property <length> room: Frame.width * 0.5;
+        x: Frame.margin;
+        y: root.height - Frame.foot - 56px + 5px;
+        width: min(self.room, Universe.icons.length * self.cell);
+        height: 56px;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-width: Universe.icons.length * parent.cell;
+            content-x: -clamp(Universe.current-photo * parent.cell - (self.width - parent.cell) / 2, 0px, max(0px, self.content-width - self.width));
+            interactive: self.content-width > self.width;
+            for kind[index] in Universe.icons: GalleryButton {
+                x: index * self.width;
+                width: clamp(Frame.width * 0.047, 48px, 68px);
+                height: 56px;
+                kind: kind;
+                current: index == Universe.current-photo;
+                label: Universe.captions[index];
+                clicked => {
+                    Universe.show-photo(index);
+                }
+            }
+        }
+    }
+
+    // World selector
+    selector := Selector {
+        x: root.width - Frame.margin - self.width;
+        y: root.height - Frame.foot - 46px;
+    }
+    gear := RoundButton {
+        x: selector.x - 55px;
+        y: selector.y;
+        icon: @image-url("icons/gear.svg");
+        label: "Настройки · " + Universe.world.name;
+        enabled: Universe.has-world && Store.phase == Phase.home;
+        opacity: self.enabled ? 1 : 0.5;
+        clicked => {
+            Universe.open(Page.settings);
+        }
+    }
+    if Universe.has-notice && !Universe.worlds-open: Notice {
+        x: root.width - Frame.margin - self.width;
+        y: selector.y - 38px;
+    }
+    if Universe.worlds-open || Universe.notice-open: Shield {
+        width: root.width;
+        height: root.height;
+        outside => {
+            Universe.worlds-open = false;
+            Universe.notice-open = false;
+        }
+    }
+    if Universe.worlds-open: WorldMenu {
+        x: root.width - Frame.margin - self.width;
+        y: selector.y - 10px - self.height;
+    }
+    if Universe.has-notice && Universe.notice-open && !Universe.worlds-open: NoticeCard {
+        x: root.width - Frame.margin - self.width;
+        y: selector.y - 38px - 8px - self.height;
+    }
+}

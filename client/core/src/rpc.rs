@@ -152,6 +152,7 @@ impl<'a> LauncherClient<'a> {
                 &format!("{SERVICE}/CheckUpdate"),
                 &CheckUpdateRequest {
                     current_version,
+                    channel: crate::update::CHANNEL.to_owned(),
                     platform: crate::platform::current() as i32,
                 },
             )

@@ -107,17 +107,11 @@ pub async fn authenticate(
     if let Some(ticket) = transport.machine_ticket() {
         builder = builder.header(MACHINE_TICKET_HEADER, ticket);
     }
-    let response = builder
-        .send()
-        .await
-        .map_err(CoreError::from)?;
+    let response = builder.send().await.map_err(CoreError::from)?;
     if !response.status().is_success() {
         return Err(failure(response, "authenticate").await);
     }
-    let auth: AuthenticateResponse = response
-        .json()
-        .await
-        .map_err(CoreError::from)?;
+    let auth: AuthenticateResponse = response.json().await.map_err(CoreError::from)?;
     Ok(GameSession {
         uuid: auth.selected_profile.id,
         name: auth.selected_profile.name,
@@ -159,10 +153,7 @@ pub async fn refresh(
     if !response.status().is_success() {
         return Err(failure(response, "refresh").await);
     }
-    let auth: AuthenticateResponse = response
-        .json()
-        .await
-        .map_err(CoreError::from)?;
+    let auth: AuthenticateResponse = response.json().await.map_err(CoreError::from)?;
     Ok(GameSession {
         uuid: auth.selected_profile.id,
         name: auth.selected_profile.name,
@@ -179,11 +170,7 @@ async fn read_limited(
     request: &str,
 ) -> Result<Vec<u8>, CoreError> {
     let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(CoreError::from)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(CoreError::from)? {
         if bytes.len() + chunk.len() > limit {
             return Err(CoreError::Transport(format!(
                 "сервер прислал больше {limit} байт в ответ на {request}"

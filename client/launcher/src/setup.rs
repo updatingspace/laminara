@@ -8,8 +8,10 @@ use laminara_core::Core;
 use laminara_core::config::{ClientConfig, EndpointConfig};
 use laminara_core::paths::LaminaraPaths;
 
-use crate::auth::AuthManager;
+use crate::auth::{AuthManager, SecretFile, Vault};
 use crate::{baked, logging};
+use laminara_core::album::AlbumSource;
+use laminara_core::identity::IdentityClient;
 
 pub const REPORT_LOG_BYTES: usize = 256 * 1024;
 
@@ -35,10 +37,20 @@ pub struct AppState {
     pub log_dir: PathBuf,
     pub data_dir: PathBuf,
     pub authlib_jar: PathBuf,
+    /// UpdSpace ID. Without it the launcher says so and offers a retry.
+    pub identity: Option<IdentityClient>,
+    pub album: Option<AlbumSource>,
+    /// The build names an album that cannot be used. It must not look absent.
+    pub album_fault: Option<String>,
+    #[cfg(feature = "demo")]
+    pub demo: crate::universe::mock::Service,
 }
 
 const DEFAULT_CLIENT_CONFIG: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_client_config.json"));
+
+#[cfg(feature = "demo")]
+const DEMO_CLIENT_CONFIG: &str = include_str!("../demo.client.json");
 
 static CLIENT_CONFIG: OnceLock<Result<EmbeddedConfig, String>> = OnceLock::new();
 
@@ -46,8 +58,10 @@ fn client_config() -> Result<&'static EmbeddedConfig, String> {
     CLIENT_CONFIG
         .get_or_init(|| {
             let baked = baked::read();
-            serde_json::from_str(baked.as_deref().unwrap_or(DEFAULT_CLIENT_CONFIG))
-                .map_err(|error| format!("embedded client config: {error}"))
+            let chosen = baked.as_deref().unwrap_or(DEFAULT_CLIENT_CONFIG);
+            #[cfg(feature = "demo")]
+            let chosen = Some(chosen).and(Some(DEMO_CLIENT_CONFIG)).unwrap_or(chosen);
+            serde_json::from_str(chosen).map_err(|error| format!("embedded client config: {error}"))
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -67,40 +81,28 @@ struct EmbeddedConfig {
     storage_name: String,
     #[serde(default)]
     branding: Branding,
+    #[serde(default)]
+    #[cfg_attr(feature = "demo", allow(dead_code))]
+    identity: ServiceAddress,
+    #[serde(default)]
+    album: ServiceAddress,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ServiceAddress {
+    base_url: String,
+    /// The album list signature key. Unused for the identity service.
+    public_key_hex: String,
+    /// The site of the login confirmation page. Unused for the album.
+    #[cfg_attr(feature = "demo", allow(dead_code))]
+    approval_origin: String,
 }
 
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Branding {
-    pub name: String,
     pub window_title: String,
-    pub tagline: String,
-    pub primary_color: String,
-    pub primary_ink: String,
-    pub background_color: String,
-    pub logo_data_uri: String,
-    pub hero_media_data_uri: TakenOnce,
-}
-
-#[derive(Default)]
-pub struct TakenOnce(std::sync::Mutex<Option<String>>);
-
-impl TakenOnce {
-    pub fn take(&self) -> String {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap_or_default()
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for TakenOnce {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(TakenOnce(std::sync::Mutex::new(Some(String::deserialize(
-            deserializer,
-        )?))))
-    }
 }
 
 const LEGACY_STORAGE_NAME: &str = "laminara";
@@ -131,7 +133,8 @@ fn sanitise_folder(raw: &str) -> String {
 pub fn adopt_legacy(parent: Option<PathBuf>, name: &str) -> Option<PathBuf> {
     let parent = parent?;
     let target = parent.join(name);
-    if name == LEGACY_STORAGE_NAME || target.exists() {
+    // A fresh Universe install must never take over a separate Laminara installation.
+    if name == "UpdatingUniverse" || name == LEGACY_STORAGE_NAME || target.exists() {
         return Some(target);
     }
     let legacy = parent.join(LEGACY_STORAGE_NAME);
@@ -208,11 +211,19 @@ fn load_or_bootstrap(paths: &LaminaraPaths, data_dir: &Path) -> Result<ClientCon
         jvm_tuning: vec![],
         default_memory_mb: 4096,
         build_settings: std::collections::HashMap::new(),
-        stale_update: None,
         game_console: false,
     };
     config.save(&file).map_err(|e| e.to_string())?;
     Ok(config)
+}
+
+/// A build signed by Apple may set `UNIVERSE_KEYCHAIN` and use the keychain.
+fn login_vault(name: &str, data_dir: &Path) -> Vault {
+    if cfg!(target_os = "macos") && option_env!("UNIVERSE_KEYCHAIN").is_none() {
+        let file = SecretFile::new(data_dir.join("logins.json"));
+        return Vault::File(std::sync::Arc::new(file));
+    }
+    Vault::System(format!("com.updspace.universe.{name}"))
 }
 
 pub fn init_state() -> Result<AppState, String> {
@@ -233,9 +244,54 @@ pub fn init_state() -> Result<AppState, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| data_dir.join("authlib-injector.jar"));
 
+    #[cfg(feature = "demo")]
+    let demo = crate::universe::mock::Service::start();
+    let embedded = client_config()?;
+    #[cfg(not(feature = "demo"))]
+    let identity_address = embedded.identity.base_url.clone();
+    #[cfg(feature = "demo")]
+    let identity_address = demo.address.clone();
+    #[cfg(not(feature = "demo"))]
+    let approval = embedded.identity.approval_origin.as_str();
+    #[cfg(feature = "demo")]
+    let approval = "";
+    let identity = (!identity_address.trim().is_empty())
+        .then(|| {
+            let client = IdentityClient::new(&identity_address)?;
+            match approval {
+                "" => Ok(client),
+                site => client.approve_at(site),
+            }
+        })
+        .transpose()
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "адрес UpdSpace ID не годится");
+            None
+        });
+    let album = (!embedded.album.base_url.trim().is_empty())
+        .then(|| AlbumSource::new(&embedded.album.base_url, &embedded.album.public_key_hex));
+    let (album, album_fault) = match album {
+        None => (None, None),
+        Some(Ok(source)) => (Some(source), None),
+        Some(Err(error)) => {
+            tracing::error!(%error, "адрес альбома не годится");
+            (None, Some(error))
+        }
+    };
+    let vault = if cfg!(feature = "demo") {
+        Vault::default()
+    } else {
+        login_vault(&name, &data_dir)
+    };
+
     Ok(AppState {
         core,
-        auth: AuthManager::default(),
+        identity,
+        album,
+        album_fault,
+        #[cfg(feature = "demo")]
+        demo,
+        auth: AuthManager::new(vault),
         sync_job: std::sync::Mutex::new(None),
         sync_jobs_started: std::sync::atomic::AtomicU64::new(0),
         game: Mutex::new(None),
@@ -245,14 +301,6 @@ pub fn init_state() -> Result<AppState, String> {
         data_dir,
         authlib_jar,
     })
-}
-
-pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    let payload = uri.strip_prefix("data:")?.split_once(";base64,")?.1;
-    base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
-        .ok()
 }
 
 #[cfg(test)]
@@ -290,6 +338,19 @@ mod storage_tests {
         }
         assert_eq!(sanitise_folder("...."), "");
         assert_eq!(sanitise_folder(""), "");
+    }
+
+    #[test]
+    fn universe_leaves_existing_laminara_data_in_place() {
+        let parent = tempfile::tempdir().unwrap();
+        let legacy = parent.path().join(LEGACY_STORAGE_NAME);
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("config.json"), "{}").unwrap();
+
+        let chosen = adopt_legacy(Some(parent.path().to_path_buf()), "UpdatingUniverse").unwrap();
+        assert_eq!(chosen, parent.path().join("UpdatingUniverse"));
+        assert!(!chosen.exists());
+        assert_eq!(std::fs::read_to_string(legacy.join("config.json")).unwrap(), "{}");
     }
 
     #[test]

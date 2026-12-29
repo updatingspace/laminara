@@ -1,0 +1,246 @@
+import { Loader } from "@laminara/contract.slint";
+import { Paint, Words, Press } from "base.slint";
+
+component Tab inherits Press {
+    in property <string> text;
+    in property <bool> on;
+    label: root.text;
+    checkable: true;
+    checked: root.on;
+    // The window ends at the edge of the pill, so the ring stays inside.
+    ring-gap: -3px;
+    height: 38px;
+    width: words.preferred-width + 28px;
+    border-radius: 19px;
+    border-width: root.on ? 0 : 1px;
+    border-color: #444651;
+    background: root.on ? Paint.gold : root.hover ? #363842 : #262832;
+    words := Words {
+        text: root.text;
+        font-size: 14px;
+        color: root.on ? Paint.gold-ink : Paint.ink;
+    }
+    if root.focused && root.on: Rectangle {
+        x: 5px;
+        y: 5px;
+        width: parent.width - 10px;
+        height: parent.height - 10px;
+        border-radius: 14px;
+        border-width: 2px;
+        border-color: Paint.gold-ink;
+    }
+}
+
+component Choice inherits Press {
+    in property <string> text;
+    in property <bool> main;
+    label: root.text;
+    width: 161.8px;
+    height: 44px;
+    border-radius: 10px;
+    background: root.main ? (root.hover ? Paint.gold-bright : Paint.gold) : root.hover ? #2f3440 : Paint.surface;
+    Words {
+        text: root.text;
+        font-size: 13.33px;
+        font-weight: 600;
+        color: root.main ? Paint.gold-ink : Paint.ink;
+    }
+}
+
+component Name inherits Words {
+    width: 100%;
+    horizontal-alignment: center;
+    accessible-role: none;
+}
+
+// The square and the tabs under it, as in the approved sketch. The space around
+// the tabs is cut away by the system where it can do that.
+export component LoaderWindow inherits Window {
+    title: "Updating Universe";
+    icon: @image-url("icons/orbit.svg");
+    no-frame: true;
+    width: 392px;
+    height: 444px;
+    background: Paint.bg;
+    default-font-family: Platform.os == OperatingSystemType.macos ? "System Font" : Platform.os == OperatingSystemType.windows ? "Segoe UI" : "Inter Variable";
+
+    out property <length> tabs-left: tabs.x;
+    out property <length> tab-first: first.width;
+    out property <length> tab-second: second.width;
+
+    sans := Text {
+        visible: false;
+        font-size: 100px;
+    }
+    init => {
+        Paint.sans-line = (sans.font-metrics.ascent - sans.font-metrics.descent) / 100px;
+    }
+    card := Rectangle {
+        x: 0;
+        y: 0;
+        width: 392px;
+        height: 392px;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: Loader.scene;
+            image-rendering: pixelated;
+            image-fit: fill;
+        }
+        TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    Loader.drag();
+                }
+            }
+        }
+        // The picture has room for the glow around the mark.
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: 39.2px - 28 * 1.078px;
+            width: 136 * 1.078px;
+            height: 120 * 1.078px;
+            source: Loader.mark;
+            image-fit: fill;
+        }
+        // A soft shade keeps the name readable over the sunset.
+        Rectangle {
+            x: 96px;
+            y: 112px;
+            width: 200px;
+            height: 84px;
+            background: @radial-gradient(circle, #11142e40 0%, #11142e00 70%);
+        }
+        Name {
+            y: 119.8px;
+            text: "Updating";
+            font-size: 34.1px;
+            font-weight: 760;
+            tracking: -0.05;
+            leading: 1.13;
+        }
+        Name {
+            // Half a step to the right: the last letter carries its spacing.
+            x: 2.5px;
+            y: 164.3px;
+            height: 15.1px;
+            text: "UNIVERSE";
+            font-size: 15.1px;
+            font-weight: 650;
+            tracking: 0.33;
+            leading: 1;
+        }
+        if Loader.failed: Rectangle {
+            y: info.y - 35px;
+            height: parent.height - self.y;
+            background: @linear-gradient(180deg, #11141b00 0%, #11141bf2 24%, #11141b 100%);
+        }
+        info := VerticalLayout {
+            x: 30.2px;
+            y: parent.height - self.height - 29.4px;
+            width: parent.width - 60.4px;
+            height: self.preferred-height;
+            spacing: 12.1px;
+            accessible-role: groupbox;
+            accessible-label: Loader.title + ". " + Loader.left;
+            HorizontalLayout {
+                spacing: 6px;
+                Words {
+                    horizontal-stretch: 1;
+                    text: Loader.title;
+                    font-size: 16.07px;
+                    font-weight: 600;
+                    tracking: -0.015;
+                    leading: 1.35;
+                    wrap: word-wrap;
+                }
+                if Loader.percent != "": Words {
+                    text: Loader.percent;
+                    font-size: 16.07px;
+                    font-weight: 600;
+                    tracking: -0.015;
+                    leading: 1.35;
+                    color: Paint.gold;
+                }
+            }
+            if !Loader.failed: Rectangle {
+                height: 6.1px;
+                border-radius: 3px;
+                background: #30333c;
+                clip: true;
+                accessible-role: progress-indicator;
+                accessible-label: "Загрузка";
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                accessible-value: Loader.moving ? 0 : round(Loader.fraction * 100);
+                Rectangle {
+                    x: Loader.moving ? self.width * Loader.sweep : 0;
+                    width: Loader.moving ? parent.width * 0.33 : Loader.fraction <= 0 ? 0 : max(6.1px, parent.width * Loader.fraction);
+                    height: 100%;
+                    border-radius: 3px;
+                    background: Paint.gold;
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Words {
+                    horizontal-stretch: 1;
+                    preferred-width: 10px;
+                    text: Loader.left;
+                    font-size: 13.2px;
+                    font-weight: 450;
+                    leading: 1.35;
+                    color: Paint.dim;
+                    wrap: word-wrap;
+                }
+                if Loader.right != "": Words {
+                    text: Loader.right;
+                    font-size: 13.2px;
+                    font-weight: 450;
+                    leading: 1.35;
+                    color: Paint.dim;
+                }
+            }
+            if Loader.failed: HorizontalLayout {
+                spacing: 8px;
+                Choice {
+                    text: "Повторить";
+                    main: true;
+                    init => {
+                        self.take-focus();
+                    }
+                    clicked => {
+                        Loader.retry();
+                    }
+                }
+                Choice {
+                    text: "Выйти";
+                    clicked => {
+                        Loader.leave();
+                    }
+                }
+            }
+        }
+    }
+    tabs := HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        y: 406px;
+        width: self.preferred-width;
+        height: 38px;
+        spacing: 8px;
+        first := Tab {
+            text: "Лаунчер";
+            on: Loader.tab == 0;
+            clicked => {
+                Loader.pick(0);
+            }
+        }
+        second := Tab {
+            text: "Медиа";
+            on: Loader.tab == 1;
+            clicked => {
+                Loader.pick(1);
+            }
+        }
+    }
+}

@@ -12,19 +12,15 @@ use zeroize::Zeroizing;
 use laminara_core::CoreError;
 use laminara_core::features::FeatureSelection;
 use laminara_core::gamelog::GameLine;
-use laminara_core::launch::LAUNCH_PROFILE_NAME;
-use laminara_core::proto::core::v1::{FeatureModel, ObjectRef};
+use laminara_core::identity::IssuedSession;
+use laminara_core::launch::{JoinTarget, LAUNCH_PROFILE_NAME};
+use laminara_core::proto::core::v1::FeatureModel;
 use laminara_core::slp;
 use laminara_core::sync::SyncProgress;
 
 use crate::auth::{AuthStatus, Session};
+use crate::console;
 use crate::setup::{AppState, SyncJob};
-use crate::{console, format};
-
-pub enum LoginError {
-    SecondFactor { message: String },
-    Failed { message: String },
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InstallState {
@@ -38,18 +34,12 @@ pub struct BuildDto {
     pub name: String,
     pub minecraft: Option<String>,
     pub loader: Option<String>,
-    pub size_bytes: u64,
     pub install: InstallState,
     pub has_features: bool,
     pub available: bool,
     pub locked: bool,
     pub lock_reason: Option<String>,
-    pub tagline: String,
-    pub description: String,
-    pub banner: Option<ObjectRef>,
-    pub cover: Option<ObjectRef>,
-    pub role: String,
-    pub role_color: String,
+    pub server_address: String,
 }
 
 pub enum SyncEvent {
@@ -67,35 +57,13 @@ pub async fn current_endpoint(state: &AppState) -> Option<String> {
     statuses.into_iter().nth(current).map(|status| status.id)
 }
 
-fn login_error(error: &laminara_core::CoreError, code: &str) -> LoginError {
-    if let laminara_core::CoreError::App { code: kind, .. } = error
-        && kind == laminara_core::error::SECOND_FACTOR_CODE
-    {
-        return LoginError::SecondFactor {
-            message: "Введите код из приложения-аутентификатора".into(),
-        };
-    }
-    if !code.is_empty() && message_contains(error, INVALID_CREDENTIALS) {
-        return LoginError::Failed {
-            message: "Неверный логин, пароль или код".into(),
-        };
-    }
-    LoginError::Failed {
-        message: player_message(error),
-    }
-}
-
 const INVALID_CREDENTIALS: &str = "invalid credentials";
 
-fn message_contains(error: &laminara_core::CoreError, sentinel: &str) -> bool {
-    matches!(
-        error,
-        laminara_core::CoreError::App { message, .. } if message.to_lowercase().contains(sentinel)
-    )
-}
-
-const LOGIN_SERVER_DOWN: &str = "Сервер входа сейчас недоступен. Попробуйте позже";
-const GAME_RUNNING: &str = "Сначала закройте игру";
+const LOGIN_SERVER_DOWN: &str = "Сервер входа сейчас недоступен. Попробуй позже";
+const GAME_RUNNING: &str = "Сначала закрой игру";
+const SIGN_IN_AGAIN: &str = "Сессия истекла. Подтверди вход заново.";
+/// Invented accounts from the in-process service.
+pub const DEMO: bool = cfg!(feature = "demo");
 
 pub(crate) async fn refuse_while_playing(state: &AppState) -> Result<(), String> {
     if state.game.lock().await.is_some() {
@@ -107,14 +75,17 @@ pub(crate) async fn refuse_while_playing(state: &AppState) -> Result<(), String>
 fn player_message(error: &laminara_core::CoreError) -> String {
     use laminara_core::CoreError;
     match error {
+        CoreError::App { code, .. } if code == "unauthenticated" => {
+            "Сессия истекла. Подтверди вход заново".into()
+        }
         CoreError::App { message, .. } => {
             for (sentinel, russian) in [
                 (INVALID_CREDENTIALS, "Неверный логин или пароль"),
                 (
                     "too many attempts",
-                    "Слишком много попыток. Подождите несколько минут",
+                    "Слишком много попыток. Подожди несколько минут",
                 ),
-                ("session expired", "Сессия истекла, войдите заново"),
+                ("session expired", "Сессия истекла. Подтверди вход заново"),
                 ("broken pipe", LOGIN_SERVER_DOWN),
                 ("connection reset", LOGIN_SERVER_DOWN),
                 ("connection refused", LOGIN_SERVER_DOWN),
@@ -125,14 +96,14 @@ fn player_message(error: &laminara_core::CoreError) -> String {
                 }
             }
             if message.trim().is_empty() {
-                return "Не удалось выполнить запрос. Попробуйте ещё раз".into();
+                return "Не удалось выполнить запрос. Попробуй ещё раз".into();
             }
             message.clone()
         }
         CoreError::NoEndpoint | CoreError::Transport(_) => {
-            "Сервер не отвечает. Проверьте подключение к интернету".into()
+            "Сервер не отвечает. Проверь подключение к интернету".into()
         }
-        CoreError::Untrusted => "Подпись сборки не совпала — скачайте лаунчер заново".into(),
+        CoreError::Untrusted => "Подпись сборки не совпала — скачай лаунчер заново".into(),
         CoreError::Sync(_) => "Не удалось установить сборку. Что именно — в логе лаунчера".into(),
         CoreError::Launch(_) => "Не удалось запустить игру. Что именно — в логе лаунчера".into(),
         CoreError::Config(_) | CoreError::Io(_) => {
@@ -171,7 +142,7 @@ impl From<&str> for Failure {
     }
 }
 
-fn player_error(context: &str, error: laminara_core::CoreError) -> String {
+pub(crate) fn player_error(context: &str, error: laminara_core::CoreError) -> String {
     tracing::error!("{context}: {error}");
     player_message(&error)
 }
@@ -186,6 +157,48 @@ fn now_unix_nanos() -> i64 {
 const TOKEN_REFRESH_LEAD: i64 = 60_000_000_000;
 const FIRST_RETRY_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(120);
+
+/// Timers stand still while the computer sleeps, so a token may be over long
+/// before the keeper wakes up. The caller holds the account operation.
+async fn renew_if_stale(state: &AppState) -> Result<(), CoreError> {
+    let stale = state
+        .auth
+        .access_expiry()
+        .is_some_and(|expiry| expiry - now_unix_nanos() <= TOKEN_REFRESH_LEAD);
+    if stale && !DEMO {
+        renew(state).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn renew(state: &AppState) -> Result<(), CoreError> {
+    let Some((endpoint_id, uuid, _)) = state.auth.identity() else {
+        return Ok(());
+    };
+    let Some(refresh) = state.auth.load_refresh(&endpoint_id, &uuid).await else {
+        return Err(CoreError::App {
+            code: "unauthenticated".into(),
+            message: "no stored login".into(),
+        });
+    };
+    let tokens = state.core.refresh(&refresh).await?;
+    state
+        .auth
+        .keep_refresh(&endpoint_id, &uuid, &tokens.refresh)
+        .await;
+    state
+        .auth
+        .update_access(tokens.access, tokens.access_expires_unix_nanos);
+    Ok(())
+}
+
+/// The access token for a protected call, renewed first when it is about to end.
+pub(crate) async fn fresh_access(state: &AppState) -> Result<Option<String>, CoreError> {
+    let _operation = state.auth.operation.lock().await;
+    renew_if_stale(state).await?;
+    Ok(state.auth.access())
+}
 
 pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
     tokio::spawn(async move {
@@ -211,21 +224,8 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
             if state.auth.generation() != generation {
                 return;
             }
-            let Some((endpoint_id, uuid, _)) = state.auth.identity() else {
-                return;
-            };
-            let Some(refresh) = state.auth.load_refresh(&endpoint_id, &uuid).await else {
-                return;
-            };
-            match state.core.refresh(&refresh).await {
-                Ok(tokens) => {
-                    state
-                        .auth
-                        .keep_refresh(&endpoint_id, &uuid, &tokens.refresh)
-                        .await;
-                    state
-                        .auth
-                        .update_access(tokens.access, tokens.access_expires_unix_nanos);
+            match renew_if_stale(&state).await {
+                Ok(()) => {
                     retry_pause = Duration::ZERO;
                     failures = 0;
                 }
@@ -249,95 +249,117 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
     });
 }
 
-pub async fn login(
-    state: &Arc<AppState>,
-    username: String,
-    password: String,
-    code: String,
-) -> Result<(), LoginError> {
+/// Takes the session the identity service issued after the browser confirmation.
+/// The previous login stays active until every step has succeeded.
+pub async fn adopt_session(state: &Arc<AppState>, issued: IssuedSession) -> Result<(), String> {
     let _operation = state.auth.operation.lock().await;
-    crate::accounts::require_idle(state)
-        .await
-        .map_err(|message| LoginError::Failed { message })?;
-    let policy = crate::accounts::policy(state)
-        .await
-        .map_err(|message| LoginError::Failed { message })?;
-    if !policy.multi_account && state.auth.status().signed_in {
-        return Err(LoginError::Failed {
-            message: "Сначала выйдите из текущего аккаунта".into(),
-        });
-    }
-    let change = crate::auth::CredentialChange::new(&state.core);
-    state.core.sign_out();
-    let result = state
+    crate::accounts::require_idle(state).await?;
+    let uuid = issued.account.uuid.clone();
+    let name = issued.account.nickname.clone();
+    crate::accounts::check_capacity(
+        &crate::accounts::policy(),
+        &state.core.saved_accounts(),
+        &uuid,
+    )?;
+    let endpoint_id = state
         .core
-        .login(&username, &password, &code)
-        .await
-        .map_err(|e| {
-            tracing::error!("login failed for {username}: {e:?}");
-            login_error(&e, &code)
-        })?;
-    tracing::info!("signed in as {}", result.account.name);
-    let endpoint_id = result.account.endpoint_id.clone();
-    let uuid = result.account.uuid.clone();
-    let name = result.account.name.clone();
+        .current_endpoint_id()
+        .ok_or("Адрес игрового сервиса не настроен")?;
 
-    crate::accounts::check_capacity(&policy, &state.core.saved_accounts(), &uuid)
-        .map_err(|message| LoginError::Failed { message })?;
-
+    let change = crate::auth::CredentialChange::new(&state.core);
+    state
+        .core
+        .restore_credentials((Some(issued.launcher.access.clone()), None));
+    if !DEMO {
+        state
+            .core
+            .report_machine()
+            .await
+            .map_err(|e| player_error("report machine", e))?;
+    }
+    let game = issued.game_session();
     state
         .auth
-        .store_refresh(&endpoint_id, &uuid, &result.tokens.refresh)
+        .store_refresh(&endpoint_id, &uuid, &issued.launcher.refresh)
         .await
-        .map_err(|message| LoginError::Failed {
-            message: format!("Не удалось сохранить вход: {message}"),
-        })?;
+        .map_err(|error| not_saved("refresh token", error))?;
     state
         .auth
-        .store_game(
-            &endpoint_id,
-            &uuid,
-            &result.session.access_token,
-            &result.session.client_token,
-        )
+        .store_game(&endpoint_id, &uuid, &game.access_token, &game.client_token)
         .await
-        .map_err(|message| LoginError::Failed {
-            message: format!("Не удалось сохранить вход в игру: {message}"),
-        })?;
+        .map_err(|error| not_saved("game session", error))?;
     state
         .core
         .remember_account(laminara_core::config::SelectedAccount {
-            endpoint_id,
+            endpoint_id: endpoint_id.clone(),
+            uuid: uuid.clone(),
+            name: name.clone(),
+        })
+        .map_err(|error| player_error("remember account", error))?;
+    let generation = state.auth.set_session(Session {
+        account: laminara_core::Account {
             uuid,
             name,
-        })
-        .map_err(|error| LoginError::Failed {
-            message: player_error("remember account", error),
-        })?;
-
-    let generation = state.auth.set_session(Session {
-        account: result.account,
-        access: Zeroizing::new(result.tokens.access),
-        access_expires_unix_nanos: result.tokens.access_expires_unix_nanos,
-        game: result.session,
+            endpoint_id,
+        },
+        access: Zeroizing::new(issued.launcher.access),
+        access_expires_unix_nanos: issued.launcher.expires_at_unix_ms.saturating_mul(1_000_000),
+        game,
     });
     change.commit();
     *state.face.lock().await = None;
     console::lock(&state.game_log).begin("");
-    spawn_token_keeper(state.clone(), generation);
+    if !DEMO {
+        spawn_token_keeper(state.clone(), generation);
+    }
+    tracing::info!("signed in through the identity service");
     Ok(())
 }
 
-pub async fn logout(state: &AppState) -> Result<(), String> {
-    let _operation = state.auth.operation.lock().await;
-    crate::accounts::require_idle(state).await?;
-    if let Some((_, uuid, _)) = state.auth.identity() {
-        crate::accounts::forget(state, &uuid).await?;
-    }
-    state.auth.clear_session();
-    state.core.sign_out();
-    console::lock(&state.game_log).begin("");
-    Ok(())
+fn not_saved(what: &str, error: String) -> String {
+    tracing::error!("{what} was not saved: {error}");
+    "Не удалось сохранить вход в хранилище системы. Попробуй ещё раз.".into()
+}
+
+/// Accounts of the demonstration live in memory and have nothing to renew.
+async fn restore_demo(
+    state: &AppState,
+    account: laminara_core::config::SelectedAccount,
+) -> Result<AuthStatus, String> {
+    let secrets = (
+        state
+            .auth
+            .load_refresh(&account.endpoint_id, &account.uuid)
+            .await,
+        state
+            .auth
+            .load_game(&account.endpoint_id, &account.uuid)
+            .await,
+    );
+    let (Some(refresh), Some((access_token, client_token))) = secrets else {
+        return Err(SIGN_IN_AGAIN.into());
+    };
+    state
+        .core
+        .remember_account(account.clone())
+        .map_err(|error| player_error("select account", error))?;
+    state.auth.set_session(Session {
+        access: Zeroizing::new(refresh.trim_end_matches("-r").to_string()),
+        access_expires_unix_nanos: i64::MAX,
+        game: laminara_core::account::GameSession {
+            uuid: account.uuid.clone(),
+            name: account.name.clone(),
+            access_token,
+            client_token,
+        },
+        account: laminara_core::Account {
+            uuid: account.uuid,
+            name: account.name,
+            endpoint_id: account.endpoint_id,
+        },
+    });
+    *state.face.lock().await = None;
+    Ok(state.auth.status())
 }
 
 pub async fn restore_session(state: &Arc<AppState>) -> Result<AuthStatus, String> {
@@ -356,6 +378,9 @@ pub(crate) async fn restore_account(
     account: laminara_core::config::SelectedAccount,
     strict: bool,
 ) -> Result<AuthStatus, String> {
+    if DEMO {
+        return restore_demo(state, account).await;
+    }
     let change = crate::auth::CredentialChange::new(&state.core);
     state.core.sign_out();
     let Some((access, client)) = state
@@ -363,7 +388,7 @@ pub(crate) async fn restore_account(
         .load_game(&account.endpoint_id, &account.uuid)
         .await
     else {
-        return Err("Сохранённый вход недоступен. Введите логин и пароль заново.".into());
+        return Err("Сохранённый вход недоступен. Подтверди вход заново.".into());
     };
     let Some(base) = state.core.base_url_for(&account.endpoint_id) else {
         return Err("Сервер сохранённого аккаунта больше не настроен".into());
@@ -396,7 +421,7 @@ pub(crate) async fn restore_account(
         }
     }
     if strict && launcher_access.is_empty() {
-        return Err("Сессия истекла. Введите логин и пароль заново.".into());
+        return Err("Сессия истекла. Подтверди вход заново.".into());
     }
 
     if let Err(e) = state.core.report_machine().await {
@@ -410,7 +435,7 @@ pub(crate) async fn restore_account(
     match state.core.refresh_session(&base, &access, &client).await {
         Ok(session) => {
             if session.uuid != account.uuid {
-                return Err("Сервер вернул другой аккаунт. Войдите заново.".into());
+                return Err("Сервер вернул другой аккаунт. Подтверди вход заново.".into());
             }
             tracing::info!("session restored for {}", session.name);
             state
@@ -473,57 +498,6 @@ pub(crate) async fn restore_account(
     Ok(state.auth.status())
 }
 
-pub struct NewsItemDto {
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub published_at_unix_nanos: i64,
-    pub tag: Option<String>,
-    pub link: Option<String>,
-    pub banner_data_uri: Option<String>,
-}
-
-pub async fn build_picture(state: &AppState, object: ObjectRef) -> Result<Vec<u8>, String> {
-    state.core.picture(&object).await.map_err(|e| {
-        tracing::warn!("картинка сборки не скачалась: {e}");
-        e.to_string()
-    })
-}
-
-pub async fn news(state: &AppState) -> Result<Vec<NewsItemDto>, String> {
-    let items = match state.core.news().await {
-        Ok(items) => items,
-        Err(e) => {
-            tracing::warn!("news fetch failed: {e}");
-            Vec::new()
-        }
-    };
-    Ok(items
-        .into_iter()
-        .map(|item| NewsItemDto {
-            id: item.id,
-            title: item.title,
-            body: item.body,
-            published_at_unix_nanos: item.published_at_unix_nanos,
-            tag: if item.tag.is_empty() {
-                None
-            } else {
-                Some(item.tag)
-            },
-            link: if item.link.is_empty() {
-                None
-            } else {
-                Some(item.link)
-            },
-            banner_data_uri: if item.banner_data_uri.is_empty() {
-                None
-            } else {
-                Some(item.banner_data_uri)
-            },
-        })
-        .collect())
-}
-
 pub async fn open_external(url: String) -> Result<(), String> {
     let lower = url.to_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -535,12 +509,12 @@ pub async fn open_external(url: String) -> Result<(), String> {
     })
 }
 
-enum Opened<'a> {
+pub(crate) enum Opened<'a> {
     Link(&'a str),
     Folder(&'a Path),
 }
 
-fn open_in_system(target: Opened<'_>) -> std::io::Result<()> {
+pub(crate) fn open_in_system(target: Opened<'_>) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let (program, prefix) = ("xdg-open", None::<&str>);
     #[cfg(target_os = "macos")]
@@ -600,7 +574,6 @@ pub async fn list_builds(state: &AppState) -> Result<Vec<BuildDto>, String> {
             } else {
                 Some(profile.loader)
             },
-            size_bytes: profile.total_size,
             install: if installed {
                 InstallState::Installed
             } else {
@@ -614,12 +587,7 @@ pub async fn list_builds(state: &AppState) -> Result<Vec<BuildDto>, String> {
             } else {
                 Some(profile.lock_reason)
             },
-            tagline: profile.tagline.trim().to_string(),
-            description: profile.description.trim().to_string(),
-            banner: profile.banner,
-            cover: profile.cover,
-            role: profile.role,
-            role_color: profile.role_color,
+            server_address: profile.server_address.trim().to_string(),
         })
         .collect())
 }
@@ -668,7 +636,7 @@ pub async fn sync_profile(
 fn sync_failure(error: &CoreError) -> Failure {
     if error.server_unreachable() {
         Failure::retryable(
-            "Загрузка прервалась: сервер не отвечает или пропала связь. Нажмите «Повторить», скачанное не потеряется"
+            "Загрузка прервалась: сервер не отвечает или пропала связь. Нажми «Повторить», скачанное не потеряется"
                 .into(),
         )
     } else {
@@ -727,7 +695,7 @@ pub(crate) fn refuse_while_syncing(state: &AppState) -> Result<(), String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match slot.as_ref() {
         Some(job) => Err(format!(
-            "Идёт загрузка сборки «{}», дождитесь её конца",
+            "Идёт загрузка сборки «{}», дождись её конца",
             job.build
         )),
         None => Ok(()),
@@ -776,7 +744,21 @@ pub fn cancel_sync(state: &AppState) {
     }
 }
 
-pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failure> {
+/// What the chosen world adds to a start.
+#[derive(Clone, Default)]
+pub struct LaunchPlan {
+    /// World to join at once and to return to from the in-game menu.
+    pub target: Option<JoinTarget>,
+    /// `None` leaves Iris alone: the build has no shader switch.
+    pub shaders: Option<bool>,
+    pub pack: Option<String>,
+}
+
+pub async fn launch(
+    state: &Arc<AppState>,
+    profile: String,
+    plan: LaunchPlan,
+) -> Result<u64, Failure> {
     let _operation = state.auth.operation.lock().await;
     let mut running = state.game.lock().await;
     if running.is_some() {
@@ -785,9 +767,12 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
     let game = state
         .auth
         .game_session()
-        .ok_or("Сессия истекла — войдите заново")?;
+        .ok_or("Сессия истекла. Подтверди вход заново")?;
     let authlib = state.authlib_jar.clone();
 
+    renew_if_stale(state)
+        .await
+        .map_err(|e| player_error("renew before a start", e))?;
     state
         .core
         .report_machine()
@@ -807,20 +792,54 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
         );
         let discarded = state
             .core
-            .discard_broken(&profile, false)
+            .discard_broken(&profile, true)
             .await
             .map_err(|e| player_error(&format!("discarding broken files of {profile}"), e))?;
         tracing::info!("discarded {discarded} broken file(s) of {profile}");
         return Err(Failure::retryable(format!(
-            "Файлы сборки повреждены ({}) и удалены. Нажмите «Повторить», чтобы скачать их заново",
+            "Файлы сборки повреждены ({}) и удалены. Нажми «Повторить», чтобы скачать их заново",
             broken.len()
         )));
     }
+    if let Some(enabled) = plan.shaders {
+        let game_dir = state.core.game_dir(&profile);
+        let library = crate::universe::shaders::library(&state.data_dir);
+        let prepared = crate::auth::offload(move || {
+            crate::universe::shaders::prepare(&game_dir, &library, plan.pack.as_deref(), enabled)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = prepared.await {
+            tracing::warn!(%error, "настройка шейдеров не записалась, игра возьмёт прежнюю");
+        }
+    }
+    let game_dir = state.core.game_dir(&profile);
+    let early = crate::auth::offload(move || {
+        let drawn = crate::universe::early::prepare(&game_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "экран загрузки не настроился, игра покажет обычный");
+            false
+        });
+        Ok(crate::universe::early::jvm_args(
+            drawn,
+            crate::universe::reduced::motion(),
+        ))
+    })
+    .await?;
+    renew_if_stale(state)
+        .await
+        .map_err(|e| player_error("renew before a start", e))?;
+    crate::service::authorize(state, &profile).await?;
     tracing::info!("launching {profile}");
 
     let child = state
         .core
-        .launch(&profile, &game, &authlib, env!("LAMINARA_VERSION"))
+        .launch(
+            &profile,
+            &game,
+            &authlib,
+            env!("LAMINARA_VERSION"),
+            plan.target.as_ref(),
+            early,
+        )
         .await
         .map_err(|e| player_error(&format!("launch failed for {profile}"), e))?;
 
@@ -837,37 +856,6 @@ pub async fn launch(state: &Arc<AppState>, profile: String) -> Result<u64, Failu
 
 pub fn game_log_tail(state: &AppState, lines: usize) -> Vec<GameLine> {
     console::lock(&state.game_log).tail(lines)
-}
-
-pub async fn player_face(state: &AppState) -> Result<Option<String>, String> {
-    let _operation = state.auth.operation.lock().await;
-    let Some(game) = state.auth.game_session() else {
-        return Ok(None);
-    };
-    let skin = match state.core.player_skin(&game.uuid).await {
-        Ok(Some(url)) => url,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            tracing::warn!(%error, "профиль игрока не загрузился, в шапке остаётся прежнее лицо");
-            return Err(player_message(&error));
-        }
-    };
-    let mut cached = state.face.lock().await;
-    if let Some((url, face)) = cached.as_ref()
-        && *url == skin
-    {
-        return Ok(Some(face.clone()));
-    }
-    match state.core.player_face(&skin).await {
-        Ok(face) => {
-            *cached = Some((skin, face.clone()));
-            Ok(Some(face))
-        }
-        Err(error) => {
-            tracing::warn!(%error, %skin, "лицо скина не собралось, в шапке остаётся прежнее");
-            Err(player_message(&error))
-        }
-    }
 }
 
 pub async fn send_launcher_log(state: &AppState) -> Result<String, String> {
@@ -911,24 +899,6 @@ pub async fn stop(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-pub struct GeneralSettings {
-    pub install_dir: String,
-    pub game_console: bool,
-}
-
-pub struct BuildSettingsDto {
-    pub max_memory_mb: Option<u32>,
-    pub default_memory_mb: u32,
-    pub allowed_memory_mb: u32,
-}
-
-pub fn general_settings(state: &AppState) -> GeneralSettings {
-    GeneralSettings {
-        install_dir: state.core.install_dir().to_string_lossy().into_owned(),
-        game_console: state.core.game_console(),
-    }
-}
-
 pub async fn collect_garbage(state: &AppState) -> Result<u64, String> {
     refuse_while_syncing(state)?;
     let removed = state
@@ -954,35 +924,10 @@ pub async fn set_install_dir(state: &AppState, path: String) -> Result<(), Strin
         .map_err(|e| player_error("set install dir", e))
 }
 
-pub fn build_settings(state: &AppState, profile: String) -> BuildSettingsDto {
-    BuildSettingsDto {
-        max_memory_mb: state.core.build_settings(&profile).max_memory_mb,
-        default_memory_mb: state.core.default_memory_mb(),
-        allowed_memory_mb: memory_ceiling(),
-    }
-}
-
-fn memory_ceiling() -> u32 {
-    laminara_core::hostmem::allowed_mb().unwrap_or(16384)
-}
-
-pub async fn set_build_memory(
-    state: &AppState,
-    profile: String,
-    max_memory_mb: Option<u32>,
-) -> Result<(), String> {
-    if let Some(asked) = max_memory_mb {
-        let ceiling = memory_ceiling();
-        if asked > ceiling {
-            return Err(format!(
-                "Игре можно отдать не больше {} — это 80% оперативной памяти этого компьютера",
-                format::memory(ceiling)
-            ));
-        }
-    }
+pub fn set_build_memory(state: &AppState, profile: &str, gib: u32) -> Result<(), String> {
     state
         .core
-        .set_build_memory(&profile, max_memory_mb)
+        .set_build_memory(profile, Some(gib.saturating_mul(1024)))
         .map_err(|e| player_error("set build memory", e))
 }
 
@@ -1004,29 +949,19 @@ pub async fn build_features(state: &AppState, profile: String) -> Result<BuildFe
     })
 }
 
-pub async fn set_build_features(
-    state: &AppState,
-    profile: String,
-    selection: FeatureSelection,
-) -> Result<(), String> {
-    state
-        .core
-        .set_feature_selection(&profile, selection)
-        .map_err(|e| player_error("set feature selection", e))
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct ServerPlayers {
     pub online: i64,
-    pub max: i64,
 }
 
 pub struct PlayerCounts {
     pub per_build: HashMap<String, ServerPlayers>,
-    pub total: ServerPlayers,
 }
 
 pub async fn player_counts(state: &AppState) -> Result<Option<PlayerCounts>, String> {
+    if DEMO {
+        return Ok(None);
+    }
     let operation = state.auth.operation.lock().await;
     let profiles = state
         .core
@@ -1056,17 +991,7 @@ pub async fn player_counts(state: &AppState) -> Result<Option<PlayerCounts>, Str
 
     let by_address: HashMap<String, ServerPlayers> = pinged
         .into_iter()
-        .filter_map(|(addr, status)| {
-            status.map(|s| {
-                (
-                    addr,
-                    ServerPlayers {
-                        online: s.online,
-                        max: s.max,
-                    },
-                )
-            })
-        })
+        .filter_map(|(addr, status)| status.map(|s| (addr, ServerPlayers { online: s.online })))
         .collect();
 
     if by_address.is_empty() {
@@ -1079,77 +1004,7 @@ pub async fn player_counts(state: &AppState) -> Result<Option<PlayerCounts>, Str
             per_build.insert(name.clone(), players);
         }
     }
-    let total = by_address
-        .values()
-        .fold(ServerPlayers::default(), |sum, players| ServerPlayers {
-            online: sum.online + players.online,
-            max: sum.max + players.max,
-        });
-
-    Ok(Some(PlayerCounts { per_build, total }))
-}
-
-#[derive(Clone)]
-pub struct UpdateDto {
-    pub version: String,
-    pub mandatory: bool,
-    pub size: u64,
-    pub can_install: bool,
-    pub blocked_reason: Option<String>,
-}
-
-const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
-
-pub async fn check_update(state: &AppState) -> Result<Option<UpdateDto>, String> {
-    match state.core.check_update(env!("LAMINARA_VERSION")).await {
-        Ok(Some(update)) => {
-            let just_tried = std::env::var(UPDATED_TO).as_deref() == Ok(update.version.as_str());
-            if just_tried || state.core.stale_update().as_deref() == Some(update.version.as_str()) {
-                if just_tried {
-                    tracing::warn!(
-                        "the update to {} left the launcher on {}, not offering it again",
-                        update.version,
-                        env!("LAMINARA_VERSION")
-                    );
-                    let _ = state.core.remember_stale_update(&update.version);
-                }
-                return Ok(None);
-            }
-            tracing::info!("launcher update available: {}", update.version);
-            Ok(Some(UpdateDto {
-                version: update.version,
-                mandatory: update.mandatory,
-                size: update.size,
-                can_install: update.can_install,
-                blocked_reason: update.blocked_reason,
-            }))
-        }
-        Ok(None) => Ok(None),
-        Err(e) => {
-            tracing::warn!("update check failed: {e}");
-            Err(player_message(&e))
-        }
-    }
-}
-
-pub async fn apply_update(
-    state: &AppState,
-    version: String,
-    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
-) -> Result<(), String> {
-    refuse_while_playing(state).await?;
-    let target = state
-        .core
-        .apply_update(env!("LAMINARA_VERSION"), on_progress)
-        .await
-        .map_err(|e| player_error("update failed", e))?;
-
-    tracing::info!("launcher updated, relaunching {}", target.display());
-    let _ = laminara_core::process::command(&target)
-        .env(UPDATED_TO, &version)
-        .spawn();
-    crate::ui::quit();
-    Ok(())
+    Ok(Some(PlayerCounts { per_build }))
 }
 
 pub async fn report_crash(

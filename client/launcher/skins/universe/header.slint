@@ -1,0 +1,359 @@
+import { Universe, Page, Person, Store, Phase } from "@laminara/contract.slint";
+import { Paint, Frame, Words, Title, Glyph, Press, Plain, Panel, Shadow, Line, Shield } from "base.slint";
+
+component Brand inherits Press {
+    label: "Updating Universe · " + (Universe.page == Page.home ? "История знака" : "Вернуться в мир");
+    enabled: Universe.page != Page.welcome;
+    width: 142px;
+    height: 44px;
+    border-radius: 6px;
+    property <color> tone: root.hover ? Paint.gold : Paint.ink;
+    clicked => {
+        if Universe.page == Page.home {
+            Universe.show-origin();
+        } else {
+            Universe.open(Page.home);
+        }
+    }
+    Image {
+        x: 0;
+        width: 47px;
+        height: 37.6px;
+        source: @image-url("icons/orbit.svg");
+        colorize: Paint.gold;
+    }
+    Title {
+        x: 57px;
+        y: 2.5px;
+        text: "Updating";
+        family: "";
+        font-size: 21px;
+        weight: 760;
+        leading: 1;
+        tracking: -0.05;
+        tint: root.tone;
+    }
+    Words {
+        x: 57px;
+        y: 29.5px;
+        text: "UNIVERSE";
+        font-size: 10px;
+        font-weight: 690;
+        leading: 1.1;
+        tracking: 0.3;
+        color: root.tone;
+    }
+}
+
+// The face and the name travel together between the header and the list.
+component Identity inherits Rectangle {
+    in property <image> face;
+    in property <string> name;
+    in property <color> tone: Paint.ink;
+    in property <length> from;
+    in property <duration> time;
+    in property <bool> tick;
+    in property <length> size: 15px;
+    property <length> travel: root.from;
+    property <float> shown: root.time > 0ms ? 0 : 1;
+    animate travel { duration: root.time; easing: Paint.settle; }
+    animate shown { duration: root.time; easing: Paint.settle; }
+    init => {
+        root.travel = 0;
+        root.shown = 1;
+    }
+    Image {
+        x: 0;
+        y: (parent.height - 28px) / 2 + root.travel;
+        width: 28px;
+        height: 28px;
+        source: root.face;
+    }
+    if root.tick: Rectangle {
+        x: 17px;
+        y: parent.height / 2 + 3px + root.travel;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #312b30;
+        opacity: root.shown;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: Paint.gold;
+            Glyph {
+                size: 10px;
+                source: @image-url("icons/check.svg");
+                colorize: #27202b;
+            }
+        }
+    }
+    Words {
+        x: 40px;
+        y: (parent.height - self.height) / 2 + root.travel;
+        text: root.name;
+        font-size: root.size;
+        font-weight: 590;
+        color: root.tone;
+    }
+}
+
+component PersonRow inherits Rectangle {
+    in property <Person> person;
+    in property <int> place;
+    height: 48px;
+    border-radius: 14px;
+    background: root.person.current ? #ffda9112 : transparent;
+    select := Press {
+        x: 0;
+        width: parent.width - 47px;
+        height: parent.height;
+        border-radius: 13px;
+        ring-gap: -3px;
+        label: root.person.current ? root.person.name + ", текущий аккаунт" : "Перейти в аккаунт " + root.person.name;
+        enabled: !Store.busy;
+        background: self.hover ? #ffda910d : transparent;
+        clicked => {
+            if root.person.current {
+                Universe.close-accounts();
+            } else {
+                Universe.choose-account(root.person.handle, root.place);
+            }
+        }
+        Identity {
+            x: 3px;
+            width: parent.width - 3px;
+            face: root.person.face;
+            name: root.person.name;
+            tick: root.person.current;
+            tone: root.person.current || select.hover ? Paint.gold : Paint.ink;
+            from: root.person.current ? -50px : 0px;
+            time: Universe.still || !root.person.current ? 0ms : 240ms;
+        }
+    }
+    leave := Press {
+        x: parent.width - 47px;
+        width: 44px;
+        height: 44px;
+        border-radius: 13px;
+        ring-gap: -3px;
+        label: "Выйти из аккаунта " + root.person.name;
+        enabled: !Store.busy;
+        background: self.hover ? #ff927817 : transparent;
+        clicked => {
+            Universe.sign-out(root.person.handle);
+        }
+        Glyph {
+            source: @image-url("icons/exit.svg");
+            colorize: leave.hover ? #ffad98 : #b9b4c6;
+        }
+    }
+}
+
+component AccountMenu inherits Rectangle {
+    property <length> full: 9px + 44px + Universe.people.length * 51px + 7px + 53px + 9px;
+    property <float> shown: Universe.still ? 1 : 0;
+    property <length> opened: Universe.still ? root.full : 60px;
+    height: root.full;
+    animate shown { duration: 240ms; easing: Paint.settle; }
+    animate opened { duration: 220ms; easing: Paint.settle; }
+    accessible-role: groupbox;
+    accessible-label: "Аккаунты";
+    init => {
+        root.shown = 1;
+        root.opened = root.full;
+        shut.take-focus();
+    }
+    changed full => {
+        root.opened = root.full;
+    }
+    Shadow {
+        y: 0;
+        height: root.opened;
+    }
+    Shield { }
+    Panel {
+        y: 0;
+        height: root.opened;
+        border-radius: 22px;
+        clip: true;
+        Words {
+            x: 14px;
+            y: 9px - 20px * (1 - root.shown);
+            height: 44px;
+            text: "Аккаунты";
+            font-weight: 640;
+            tracking: -0.02;
+            opacity: root.shown;
+        }
+        for person[place] in Universe.people: PersonRow {
+            x: 9px;
+            y: 9px + 44px + 3px + place * 51px;
+            width: parent.width - 18px;
+            person: person;
+            place: place;
+        }
+        add := Press {
+            x: 9px;
+            y: 9px + 44px + Universe.people.length * 51px + 7px;
+            width: parent.width - 18px;
+            height: 53px;
+            border-radius: 13px;
+            ring-gap: -3px;
+            label: "Добавить аккаунт";
+            enabled: !Store.busy;
+            background: self.hover ? Paint.surface : transparent;
+            clicked => {
+                Universe.add-account();
+            }
+            Line {
+                y: 0;
+                background: #ffffff22;
+            }
+            Glyph {
+                x: 10px;
+                size: 14px;
+                source: @image-url("icons/plus.svg");
+                colorize: Paint.gold;
+            }
+            Words {
+                x: 43px;
+                text: "Добавить аккаунт";
+                font-size: 15px;
+                font-weight: 590;
+                color: add.hover ? Paint.teal : #eee9f4;
+            }
+        }
+    }
+    shut := Press {
+        x: root.width - 44px;
+        y: 8px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        ring-gap: -4px;
+        label: "Закрыть список аккаунтов";
+        clicked => {
+            Universe.close-accounts();
+        }
+        Glyph {
+            size: 14px;
+            source: @image-url("icons/close.svg");
+            colorize: shut.hover ? Paint.ink : #c9c4d2;
+        }
+    }
+}
+
+export component Header inherits Rectangle {
+    property <bool> home: Universe.page == Page.home;
+    property <length> account-width: max(164px, guide.widest + 64px);
+    property <length> account-x: Frame.width - Frame.margin - 52px - root.account-width;
+    height: Frame.header;
+    public function focus-switch() {
+        switch.take-focus();
+    }
+
+    // The button is as wide as the widest connected name needs.
+    guide := Rectangle {
+        property <length> widest: column.preferred-width;
+        width: 0;
+        height: 0;
+        visible: false;
+        column := VerticalLayout {
+            for person in Universe.people: Words {
+                text: person.name;
+                font-size: 15px;
+                font-weight: 590;
+            }
+        }
+    }
+
+    Brand {
+        x: Frame.margin;
+    }
+
+    if Universe.page == Page.settings || Universe.page == Page.profile: Plain {
+        x: (parent.width - self.width) / 2;
+        width: self.min-width;
+        text: "Вернуться в мир";
+        size: 15px;
+        tone: Paint.dim;
+        tone-hover: Paint.ink;
+        clicked => {
+            Universe.open(Page.home);
+        }
+    }
+
+    if Universe.page != Page.welcome && !Universe.accounts-open: account := Press {
+        property <bool> here: Universe.page == Page.profile;
+        x: root.account-x;
+        width: root.account-width;
+        height: 44px;
+        border-radius: 22px;
+        label: "Профиль " + Universe.nickname;
+        background: root.home ? #0d0e186b : self.here || self.hover ? Paint.surface : transparent;
+        border-width: root.home ? 1px : 0px;
+        border-color: #ffffff33;
+        clicked => {
+            Universe.open(Page.profile);
+        }
+        for turn in [Universe.identity-turn]: Identity {
+            x: 12px;
+            width: parent.width - 12px;
+            face: Universe.face;
+            name: Universe.nickname;
+            from: Universe.identity-from;
+            time: Universe.still ? 0ms : Universe.identity-time;
+            tone: account.here || (account.hover && !root.home) ? Paint.teal : Paint.ink;
+        }
+    }
+
+    switch := Press {
+        x: Frame.width - Frame.margin - 44px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        visible: Universe.page != Page.welcome && !Universe.accounts-open;
+        enabled: self.visible;
+        label: "Сменить аккаунт";
+        background: root.home ? #0d0e186b : transparent;
+        border-width: 1px;
+        border-color: self.hover ? Paint.gold : root.home ? #ffffff33 : Paint.line;
+        clicked => {
+            Universe.toggle-accounts();
+        }
+        Glyph {
+            size: 23px;
+            source: @image-url("icons/switch.svg");
+            colorize: switch.hover ? Paint.gold : Paint.ink;
+        }
+    }
+}
+
+export component AccountLayer inherits Rectangle {
+    property <length> widest: max(164px, guide.widest + 64px);
+    guide := Rectangle {
+        property <length> widest: column.preferred-width;
+        width: 0;
+        height: 0;
+        visible: false;
+        column := VerticalLayout {
+            for person in Universe.people: Words {
+                text: person.name;
+                font-size: 15px;
+                font-weight: 590;
+            }
+        }
+    }
+    Shield {
+        outside => {
+            Universe.close-accounts();
+        }
+    }
+    AccountMenu {
+        x: Frame.width - Frame.margin - self.width;
+        y: (Frame.header - 44px) / 2 - 8px;
+        width: root.widest + 52px;
+    }
+}

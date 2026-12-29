@@ -1,0 +1,206 @@
+import { Universe, LoginStep, Store, Phase } from "@laminara/contract.slint";
+import { Paint, Frame, Words, Paragraph, Title, Primary, Plain, TextLink } from "base.slint";
+
+component Quiet inherits Plain {
+    height: 54px;
+    border-radius: 27px;
+    inset: 23px;
+    background: root.hover ? #ffffff1a : #ffffff08;
+    border-width: 1px;
+    border-color: #ffffff33;
+    tone-hover: Paint.ink;
+}
+
+component Bright inherits Primary {
+    height: 54px;
+    border-radius: 27px;
+    inset: 23px;
+    gap: 11px;
+}
+
+component Lead inherits Paragraph {
+    font-size: clamp(Frame.width * 0.0148, 16px, 20px);
+    leading: 1.55;
+    tint: #ede6f1;
+}
+
+component Heading inherits Title {
+    font-size: clamp(Frame.width * 0.042, 32px, 58px);
+    leading: 1.07;
+}
+
+export component WelcomePage inherits Rectangle {
+    property <bool> small: Frame.height <= 670px;
+    property <length> wide: min(Frame.width * 0.53, 650px);
+    property <length> title: clamp(min(Frame.width * 0.077, Frame.height * 0.124), 58px, 124px);
+    property <length> gap: root.small ? 20px : 32px;
+
+    VerticalLayout {
+        x: Frame.margin;
+        width: root.wide;
+        height: root.height;
+        padding-top: root.small ? 10px : 32px;
+        padding-bottom: root.small ? 74px : Frame.header + 32px;
+        alignment: center;
+
+        if Universe.login-step == LoginStep.intro && !Universe.login-adding: VerticalLayout {
+            Title {
+                text: "Добро";
+                font-size: root.title;
+                leading: 0.98;
+                tracking: -0.05;
+            }
+            Title {
+                text: "пожаловать";
+                italic: true;
+                font-size: root.title;
+                leading: 0.98;
+                tracking: -0.05;
+                tint: #ffca9e;
+            }
+            Rectangle {
+                height: 23px;
+            }
+            Lead {
+                width: self.font-size * 22.2;
+                text: "Войди с UpdSpace ID, чтобы открыть свои миры и профиль.";
+            }
+        }
+        if Universe.login-step == LoginStep.intro && Universe.login-adding: VerticalLayout {
+            spacing: 20px;
+            Heading {
+                text: Universe.login-renewing ? "Подтверди вход" : "Добавить аккаунт";
+            }
+            Lead {
+                width: self.font-size * 22.2;
+                text: Universe.login-renewing ? "Сессия " + Universe.nickname + " закончилась. Войди ещё раз, настройки и миры на месте." : "Выбери другой профиль UpdSpace ID. Аккаунт " + Universe.nickname + " останется в лаунчере.";
+            }
+        }
+        if Universe.login-step == LoginStep.intro: HorizontalLayout {
+            padding-top: root.gap;
+            spacing: 12px;
+            alignment: start;
+            Bright {
+                text: "Войти в браузере";
+                icon: @image-url("icons/external.svg");
+                icon-after: true;
+                enabled: !Store.busy;
+                clicked => {
+                    Universe.begin-login(false);
+                }
+            }
+            Quiet {
+                text: "По QR-коду";
+                icon: @image-url("icons/qr.svg");
+                enabled: !Store.busy;
+                clicked => {
+                    Universe.begin-login(true);
+                }
+            }
+        }
+        if Universe.login-step == LoginStep.intro && Universe.login-adding: HorizontalLayout {
+            padding-top: 10px;
+            alignment: start;
+            TextLink {
+                inset: 0px;
+                fill-hover: transparent;
+                text: "Вернуться к " + Universe.nickname;
+                clicked => {
+                    Universe.cancel-login();
+                }
+            }
+        }
+
+        if Universe.login-step == LoginStep.waiting: VerticalLayout {
+            spacing: 20px;
+            Heading {
+                text: Universe.login-qr ? "Вход по QR-коду" : "Подтверди вход";
+            }
+            Lead {
+                width: self.font-size * 26;
+                text: Universe.login-qr ? "Сверь код в лаунчере и на экране подтверждения." : "Проверь, что в открывшейся вкладке тот же код, и разреши вход.";
+            }
+        }
+        if Universe.login-step == LoginStep.waiting: HorizontalLayout {
+            padding-top: root.small ? 14px : 26px;
+            spacing: 26px;
+            alignment: start;
+            if Universe.login-qr && Universe.login-ready: Rectangle {
+                width: 184px;
+                height: 184px;
+                border-radius: 14px;
+                background: white;
+                accessible-role: image;
+                accessible-label: "QR-код для подтверждения входа";
+                Image {
+                    width: 152px;
+                    height: 152px;
+                    source: Universe.qr;
+                    image-rendering: pixelated;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Words {
+                    text: "Код для сверки";
+                    font-size: 14px;
+                    color: #d2cbd8;
+                }
+                Words {
+                    text: Universe.login-code == "" ? " " : Universe.login-code;
+                    font-family: "JetBrains Mono";
+                    font-size: clamp(Frame.width * 0.026, 24px, 36px);
+                    font-weight: 640;
+                    leading: 1.35;
+                    tracking: 0.05;
+                    color: Paint.gold;
+                }
+                Rectangle {
+                    height: 9px;
+                }
+                Words {
+                    text: Universe.login-status;
+                    font-size: 14px;
+                    color: #a8ddcf;
+                    accessible-role: text;
+                }
+            }
+        }
+        if Universe.login-step == LoginStep.waiting: HorizontalLayout {
+            padding-top: root.gap;
+            spacing: 12px;
+            alignment: start;
+            Bright {
+                text: Universe.login-qr ? "Открыть на компьютере" : "Открыть ещё раз";
+                enabled: Universe.login-ready;
+                clicked => {
+                    Universe.open-approval();
+                }
+            }
+            Quiet {
+                text: "Отменить";
+                clicked => {
+                    Universe.cancel-login();
+                }
+            }
+        }
+        if Universe.login-notice != "": VerticalLayout {
+            padding-top: 18px;
+            Paragraph {
+                width: min(root.wide, 520px);
+                text: Universe.login-notice;
+                font-size: 14px;
+                leading: 1.55;
+                tint: #ffdaae;
+            }
+        }
+    }
+
+    if Universe.note != "": Words {
+        x: Frame.margin;
+        y: root.height - self.height - (root.small ? 15px : 32px);
+        text: Universe.note;
+        font-size: 13px;
+        color: #b9afc5;
+    }
+}

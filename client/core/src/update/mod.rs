@@ -24,18 +24,117 @@ pub fn relaunch_target(layout: &InstallLayout) -> PathBuf {
     target.to_path_buf()
 }
 
+/// The set of releases this build follows. It is a part of every signed release.
+pub const CHANNEL: &str = env!("UU_UPDATE_CHANNEL");
+
+/// Why the launcher cannot be confirmed as current. None of these is ever
+/// treated as "nothing to update".
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateTrouble {
+    #[error("the update server is unreachable: {0}")]
+    Unreachable(String),
+    #[error("the update server failed: {0}")]
+    ServerFailed(String),
+    #[error("the server has no signed release")]
+    NotPublished,
+    #[error("the release signature is not trusted")]
+    Untrusted,
+    #[error("the server answered with the channel {0:?}")]
+    WrongChannel(String),
+    #[error("release {version} has no package for this system")]
+    NoPackage { version: String },
+    #[error("release {version} cannot replace this installation: {reason}")]
+    Managed { version: String, reason: String },
+    #[error("release {version} ships an installer only")]
+    Installer { version: String },
+    #[error("the download was cut: {0}")]
+    Interrupted(String),
+    #[error("the server does not serve the package: {0}")]
+    Missing(String),
+    #[error("the package does not match its checksum")]
+    Damaged,
+    #[error("the disk refused: {0}")]
+    Storage(String),
+    #[error("the new version was not installed: {0}")]
+    Install(String),
+}
+
+impl From<CoreError> for UpdateTrouble {
+    fn from(error: CoreError) -> Self {
+        match error {
+            // The server did answer, only not with a release.
+            CoreError::Transport(why) if why.starts_with("http ") => Self::ServerFailed(why),
+            CoreError::Transport(why) => Self::Unreachable(why),
+            CoreError::NoEndpoint => Self::Unreachable("no endpoint".into()),
+            CoreError::App { code, .. } if code == "unavailable" => Self::NotPublished,
+            CoreError::Untrusted => Self::Untrusted,
+            CoreError::Io(why) => Self::Storage(why),
+            other => Self::ServerFailed(other.to_string()),
+        }
+    }
+}
+
+/// The answer of a signed release about this installation.
 #[derive(Debug, Clone)]
-pub struct AvailableUpdate {
+pub enum Verdict {
+    Current,
+    Newer(Box<Package>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Package {
     pub version: String,
-    pub notes: String,
-    pub mandatory: bool,
-    pub file_name: String,
-    pub size: u64,
-    pub object_key: String,
-    pub algo: i32,
-    pub hash_hex: String,
-    pub can_install: bool,
-    pub blocked_reason: Option<String>,
+    pub artifact: LauncherArtifact,
+    pub layout: InstallLayout,
+}
+
+impl Package {
+    /// The same bytes under the same version.
+    pub fn matches(&self, other: &Package) -> bool {
+        self.version == other.version && self.artifact == other.artifact
+    }
+
+    pub fn target(&self) -> Result<&Path, UpdateTrouble> {
+        self.layout
+            .target()
+            .ok_or_else(|| UpdateTrouble::Install("no place to install".into()))
+    }
+}
+
+/// Reads a release whose signature has been checked already.
+pub fn judge(
+    release: &LauncherRelease,
+    current: &str,
+    platform: Platform,
+    layout: InstallLayout,
+) -> Result<Verdict, UpdateTrouble> {
+    if !well_formed(&release.version) {
+        return Err(UpdateTrouble::NotPublished);
+    }
+    if !is_newer(&release.version, current) {
+        return Ok(Verdict::Current);
+    }
+    let version = release.version.clone();
+    let Some(artifact) = artifact_for(release, platform, &layout) else {
+        return Err(UpdateTrouble::NoPackage { version });
+    };
+    if let InstallLayout::Managed { reason } = &layout {
+        let reason = reason.clone();
+        return Err(UpdateTrouble::Managed { version, reason });
+    }
+    if artifact.kind == LauncherArtifactKind::Installer as i32 {
+        return Err(UpdateTrouble::Installer { version });
+    }
+    Ok(Verdict::Newer(Box::new(Package {
+        version,
+        artifact: artifact.clone(),
+        layout,
+    })))
+}
+
+fn well_formed(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok())
 }
 
 pub fn artifact_for<'a>(
@@ -119,7 +218,9 @@ fn unpack_within<R: std::io::Read>(
             use std::os::unix::fs::PermissionsExt;
             if let Ok(mode) = entry.header().mode() {
                 entry.set_preserve_permissions(false);
-                let _ = entry.unpack_in(dest);
+                entry
+                    .unpack_in(dest)
+                    .map_err(|e| CoreError::Io(format!("unpack bundle entry: {e}")))?;
                 let target = dest.join(&path);
                 if target.is_file() {
                     let keep = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
@@ -131,7 +232,7 @@ fn unpack_within<R: std::io::Read>(
         }
         entry
             .unpack_in(dest)
-            .map_err(|e| CoreError::Launch(format!("unpack bundle entry: {e}")))?;
+            .map_err(|e| CoreError::Io(format!("unpack bundle entry: {e}")))?;
     }
     Ok(())
 }
@@ -169,24 +270,23 @@ pub async fn download_artifact(
     artifact: &LauncherArtifact,
     staging: &Path,
     on_bytes: impl Fn(u64, u64) + Send + Sync,
-) -> Result<PathBuf, CoreError> {
+) -> Result<PathBuf, UpdateTrouble> {
     use futures::StreamExt;
     use std::io::Write;
 
-    let object = artifact
-        .object
-        .as_ref()
-        .ok_or_else(|| CoreError::Launch("release artifact has no object".into()))?;
-    let hash = object
-        .hash
-        .as_ref()
-        .ok_or_else(|| CoreError::Launch("release artifact has no hash".into()))?;
+    let malformed = || UpdateTrouble::ServerFailed("release artifact has no object".into());
+    let object = artifact.object.as_ref().ok_or_else(malformed)?;
+    let hash = object.hash.as_ref().ok_or_else(malformed)?;
     let expected = hex::encode(&hash.value);
     let key = crate::manifest::object_key(hash.algo, &hash.value)?;
+    let name = Path::new(&artifact.file_name)
+        .file_name()
+        .filter(|name| *name == artifact.file_name.as_str())
+        .ok_or_else(|| UpdateTrouble::ServerFailed("bad package name".into()))?;
+    let storage = |what: &str, e: std::io::Error| UpdateTrouble::Storage(format!("{what}: {e}"));
 
-    std::fs::create_dir_all(staging)
-        .map_err(|e| CoreError::Launch(format!("create staging: {e}")))?;
-    let dest = staging.join(&artifact.file_name);
+    std::fs::create_dir_all(staging).map_err(|e| storage("create staging", e))?;
+    let dest = staging.join(name);
     let _ = std::fs::remove_file(&dest);
 
     let url = format!("{}/objects/{}", base_url.trim_end_matches('/'), key);
@@ -195,35 +295,39 @@ pub async fn download_artifact(
         .get(&url)
         .send()
         .await
-        .map_err(|e| CoreError::Launch(format!("download launcher: {}", describe(&e))))?
-        .error_for_status()
-        .map_err(|e| CoreError::Launch(format!("download launcher: {}", describe(&e))))?;
+        .map_err(|e| UpdateTrouble::Interrupted(describe(&e)))?;
+    if !response.status().is_success() {
+        return Err(UpdateTrouble::Missing(format!(
+            "http {}",
+            response.status().as_u16()
+        )));
+    }
 
     let limit = object.size;
-    let mut file = std::fs::File::create(&dest)
-        .map_err(|e| CoreError::Launch(format!("create {}: {e}", dest.display())))?;
+    let mut file = std::fs::File::create(&dest).map_err(|e| storage("create package", e))?;
     let mut hasher = blake3::Hasher::new();
     let mut done = 0u64;
     let mut stream = response.bytes_stream();
+    on_bytes(0, limit);
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| CoreError::Launch(format!("download launcher: {}", describe(&e))))?;
+        let chunk = chunk.map_err(|e| UpdateTrouble::Interrupted(describe(&e)))?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
         if done > limit {
             drop(file);
             let _ = std::fs::remove_file(&dest);
-            return Err(CoreError::Untrusted);
+            return Err(UpdateTrouble::Damaged);
         }
         file.write_all(&chunk)
-            .map_err(|e| CoreError::Launch(format!("write update: {e}")))?;
+            .map_err(|e| storage("write package", e))?;
         on_bytes(done, limit);
     }
+    file.sync_all().map_err(|e| storage("write package", e))?;
     drop(file);
 
     if hasher.finalize().to_hex().to_string() != expected {
         let _ = std::fs::remove_file(&dest);
-        return Err(CoreError::Untrusted);
+        return Err(UpdateTrouble::Damaged);
     }
     Ok(dest)
 }
@@ -351,5 +455,114 @@ mod tests {
             "laminara.exe"
         );
         assert!(artifact_for(&release, Platform::MacOsArm64, &portable).is_none());
+    }
+
+    fn release(version: &str, artifacts: Vec<LauncherArtifact>) -> LauncherRelease {
+        LauncherRelease {
+            version: version.into(),
+            artifacts,
+            ..Default::default()
+        }
+    }
+
+    fn bundle() -> InstallLayout {
+        InstallLayout::MacBundle {
+            target: "/Users/p/Universe.app".into(),
+        }
+    }
+
+    #[test]
+    fn only_a_signed_equal_or_older_release_confirms_the_version() {
+        let mac = || {
+            vec![artifact(
+                Platform::MacOsArm64,
+                LauncherArtifactKind::AppBundleTarGz,
+                "U.app.tar.gz",
+            )]
+        };
+        let ask = |version: &str, artifacts, layout| {
+            judge(
+                &release(version, artifacts),
+                "2.7.0",
+                Platform::MacOsArm64,
+                layout,
+            )
+        };
+        for version in ["2.7.0", "2.6.9"] {
+            assert!(matches!(
+                ask(version, vec![], bundle()),
+                Ok(Verdict::Current)
+            ));
+        }
+        // Any newer version is required, whatever `minimum_version` says.
+        match ask("2.7.1", mac(), bundle()) {
+            Ok(Verdict::Newer(package)) => assert_eq!(package.version, "2.7.1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            ask("2.7.1", vec![], bundle()).unwrap_err(),
+            UpdateTrouble::NoPackage {
+                version: "2.7.1".into()
+            }
+        );
+        assert!(matches!(
+            ask(
+                "2.7.1",
+                vec![artifact(
+                    Platform::MacOsArm64,
+                    LauncherArtifactKind::Installer,
+                    "U.dmg"
+                )],
+                bundle()
+            ),
+            Err(UpdateTrouble::Installer { .. })
+        ));
+        assert!(matches!(
+            ask(
+                "2.7.1",
+                vec![artifact(
+                    Platform::MacOsArm64,
+                    LauncherArtifactKind::RawExecutable,
+                    "u"
+                )],
+                InstallLayout::Managed {
+                    reason: "app translocation".into()
+                }
+            ),
+            Err(UpdateTrouble::Managed { .. })
+        ));
+        for broken in ["", "latest", "2.7", "2.7.x"] {
+            assert_eq!(
+                ask(broken, mac(), bundle()).unwrap_err(),
+                UpdateTrouble::NotPublished,
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_package_is_noticed_under_the_same_version() {
+        let package = |byte| {
+            let mut artifact = artifact(
+                Platform::MacOsArm64,
+                LauncherArtifactKind::AppBundleTarGz,
+                "U.app.tar.gz",
+            );
+            artifact
+                .object
+                .as_mut()
+                .unwrap()
+                .hash
+                .as_mut()
+                .unwrap()
+                .value = vec![byte];
+            Package {
+                version: "2.7.1".into(),
+                artifact,
+                layout: bundle(),
+            }
+        };
+        assert!(package(1).matches(&package(1)));
+        assert!(!package(1).matches(&package(2)));
     }
 }

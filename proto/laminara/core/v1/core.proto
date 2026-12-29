@@ -144,4 +144,5 @@ message LauncherRelease {
   repeated LauncherArtifact artifacts = 4;
   string minimum_version = 5;
   string notes = 6;
+  string channel = 7; // Part of the signed canonical bytes.
 }

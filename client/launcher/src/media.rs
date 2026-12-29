@@ -5,7 +5,6 @@ use image::{DynamicImage, GenericImageView, Rgb, RgbImage};
 use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::motion::HeroMotion;
-use crate::setup::decode_data_uri;
 
 const DEFAULT_HERO: &[u8] = include_bytes!("../assets/hero.jpg");
 const HERO_MAX_WIDTH: u32 = 1920;
@@ -262,7 +261,7 @@ fn decode(data_uri: &str) -> Option<DynamicImage> {
     image::load_from_memory(&bytes).ok()
 }
 
-fn mask(canvas: &mut image::RgbaImage, radius: f32) {
+pub(crate) fn mask(canvas: &mut image::RgbaImage, radius: f32) {
     let (width, height) = (canvas.width() as f32, canvas.height() as f32);
     for (x, y, pixel) in canvas.enumerate_pixels_mut() {
         let px = x as f32 + 0.5;
@@ -306,6 +305,14 @@ fn rgba(picture: &DynamicImage) -> Image {
     let pixels = picture.to_rgba8();
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixels.as_raw(), width, height);
     Image::from_rgba8(buffer)
+}
+
+pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let payload = uri.strip_prefix("data:")?.split_once(";base64,")?.1;
+    base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()
 }
 
 #[cfg(test)]

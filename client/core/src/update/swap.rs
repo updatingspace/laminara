@@ -44,7 +44,6 @@ fn replace_file(staged: &Path, target: &Path) -> Result<(), CoreError> {
         }
         return Err(CoreError::Launch(format!("install the new launcher: {e}")));
     }
-    let _ = std::fs::remove_file(&backup);
     Ok(())
 }
 
@@ -63,17 +62,43 @@ fn replace_directory(staged: &Path, target: &Path) -> Result<(), CoreError> {
         }
         return Err(CoreError::Launch(format!("install the new bundle: {e}")));
     }
-    let _ = std::fs::remove_dir_all(&backup);
     Ok(())
 }
 
-pub fn cleanup_stale(layout: &InstallLayout) {
-    let Some(target) = layout.target() else {
-        return;
-    };
+/// Puts the previous launcher back when the new one did not start.
+pub fn restore(layout: &InstallLayout) -> Result<(), CoreError> {
+    let target = layout
+        .target()
+        .ok_or_else(|| CoreError::Launch("nothing to restore".into()))?;
     let backup = with_suffix(target, ".old");
-    let _ = std::fs::remove_file(&backup);
-    let _ = std::fs::remove_dir_all(&backup);
+    let failed = |e: std::io::Error| CoreError::Launch(format!("restore the launcher: {e}"));
+    if !backup.exists() {
+        return Err(CoreError::Launch("the previous launcher is gone".into()));
+    }
+    let rejected = with_suffix(target, ".rejected");
+    remove(&rejected);
+    if target.exists() {
+        std::fs::rename(target, &rejected).map_err(failed)?;
+    }
+    if let Err(e) = std::fs::rename(&backup, target) {
+        let _ = std::fs::rename(&rejected, target);
+        return Err(failed(e));
+    }
+    remove(&rejected);
+    Ok(())
+}
+
+/// The running launcher has been confirmed, so the previous one may go.
+pub fn discard_backup(layout: &InstallLayout) {
+    if let Some(target) = layout.target() {
+        remove(&with_suffix(target, ".old"));
+        remove(&with_suffix(target, ".rejected"));
+    }
+}
+
+fn remove(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(path);
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
@@ -99,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replaces_a_portable_binary_and_clears_the_backup() {
+    fn the_backup_stays_until_the_new_launcher_is_confirmed() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("laminara");
         std::fs::write(&target, b"old").unwrap();
@@ -116,11 +141,24 @@ mod tests {
         .unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert!(
-            !tmp.path().join("laminara.old").exists(),
-            "backup must be cleaned up"
-        );
         assert!(!staged.exists(), "staged file must have been consumed");
+        let layout = InstallLayout::Portable {
+            target: target.clone(),
+        };
+        let backup = tmp.path().join("laminara.old");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+        restore(&layout).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!backup.exists());
+        assert!(
+            restore(&layout).is_err(),
+            "there is nothing left to restore"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+
+        std::fs::write(&backup, b"older").unwrap();
+        discard_backup(&layout);
+        assert!(!backup.exists() && target.exists());
     }
 
     #[test]
@@ -203,5 +241,31 @@ mod tests {
             b"old",
             "the original launcher must survive a failed update"
         );
+    }
+
+    #[test]
+    fn a_bundle_comes_back_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |place: &Path, body: &[u8]| {
+            std::fs::create_dir_all(place.join("Contents/MacOS")).unwrap();
+            std::fs::write(place.join("Contents/MacOS/laminara"), body).unwrap();
+        };
+        let target = tmp.path().join("U.app");
+        let staged = tmp.path().join("stage/U.app");
+        make(&target, b"old");
+        make(&staged, b"new");
+        let layout = InstallLayout::MacBundle {
+            target: target.clone(),
+        };
+        let body = || std::fs::read(target.join("Contents/MacOS/laminara")).unwrap();
+        apply(&layout, &staged).unwrap();
+        assert_eq!(body(), b"new");
+        restore(&layout).unwrap();
+        assert_eq!(body(), b"old");
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
     }
 }

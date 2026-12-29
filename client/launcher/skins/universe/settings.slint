@@ -1,0 +1,618 @@
+import { Universe, Preset, Switchable, Store, Phase } from "@laminara/contract.slint";
+import { Paint, Frame, Words, Paragraph, Title, Glyph, Press, Plain, Primary, TextLink, Line, Panel, Shadow, Shield } from "base.slint";
+
+// The shader row must not push the buttons below the window.
+global Room {
+    out property <bool> tight: Frame.low || (Universe.shaders-on && Universe.graphics && Frame.height < 790px);
+}
+
+component PresetCard inherits Press {
+    in property <Preset> preset;
+    label: root.preset.name + ". " + root.preset.detail + ". " + root.preset.cost;
+    enabled: root.preset.enabled;
+    checkable: true;
+    checked: root.preset.chosen;
+    height: Room.tight ? 94px : 101px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.preset.chosen ? Paint.teal : Paint.line;
+    background: root.preset.chosen ? #243838 : root.hover ? Paint.surface : transparent;
+    opacity: root.enabled ? 1 : 0.65;
+    VerticalLayout {
+        padding-left: Room.tight ? 14px : 17px;
+        padding-right: 10px;
+        padding-top: Room.tight ? 10px : 14px;
+        Words {
+            text: root.preset.name;
+            font-weight: 590;
+            color: root.hover && !root.preset.chosen ? Paint.teal : Paint.ink;
+        }
+        Rectangle {
+            height: 3px;
+        }
+        Words {
+            text: root.preset.detail;
+            font-size: 14px;
+            color: Paint.dim;
+        }
+        Rectangle {
+            height: 8px;
+        }
+        Words {
+            text: root.preset.cost;
+            font-size: 13px;
+            font-weight: 590;
+            color: Paint.gold;
+            overflow: elide;
+        }
+        Rectangle { }
+    }
+}
+
+export component SwitchRow inherits Press {
+    in property <string> title;
+    in property <string> need;
+    in property <bool> on;
+    label: root.title;
+    accessible-role: switch;
+    checkable: true;
+    checked: root.on;
+    height: Room.tight ? 45px : 47px;
+    ring-gap: -3px;
+    border-radius: 0px;
+    opacity: root.enabled ? 1 : 0.65;
+    Line {
+        y: 0;
+    }
+    Words {
+        x: 0;
+        width: parent.width - 56px - (root.need == "" ? 0px : 60px);
+        text: root.title;
+        overflow: elide;
+        font-weight: 590;
+        color: root.hover ? Paint.teal : Paint.ink;
+    }
+    if root.need != "": Words {
+        x: parent.width - 56px - self.width;
+        text: root.need;
+        font-size: 14px;
+        color: Paint.gold;
+    }
+    Rectangle {
+        x: parent.width - 46px;
+        width: 46px;
+        height: 26px;
+        border-radius: 13px;
+        background: root.on ? Paint.teal : #516465;
+        Rectangle {
+            x: root.on ? 24px : 4px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: root.on ? #102527 : white;
+            animate x { duration: Universe.still ? 0ms : 190ms; easing: ease-out; }
+        }
+    }
+}
+
+component Group inherits VerticalLayout {
+    in property <string> title;
+    in property <[Switchable]> rows;
+    alignment: start;
+    padding-top: 12px;
+    Words {
+        text: root.title;
+        font-size: 14px;
+        font-weight: 690;
+        color: Paint.teal;
+    }
+    Rectangle {
+        height: 6px;
+    }
+    for row in root.rows: SwitchRow {
+        title: row.title;
+        need: row.need;
+        on: row.on;
+        enabled: row.enabled;
+        clicked => {
+            Universe.flip(row.index);
+        }
+    }
+}
+
+component RamSlider inherits Rectangle {
+    property <bool> warn: Universe.ram-warning != "";
+    property <color> tone: root.warn ? Paint.warn : Paint.teal;
+    property <float> share: Universe.ram-limit > 1 ? (Universe.ram - 1) / (Universe.ram-limit - 1) : 0;
+    property <bool> enabled: Universe.ram-known && Universe.ram-limit > 1;
+    height: 28px;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: slider;
+    accessible-label: "ОЗУ для игры";
+    accessible-value: Universe.ram;
+    accessible-value-minimum: 1;
+    accessible-value-maximum: Universe.ram-limit;
+    accessible-value-step: 1;
+    accessible-description: Universe.ram-hint + " " + Universe.ram-warning;
+    accessible-action-increment => {
+        root.nudge(1);
+    }
+    accessible-action-decrement => {
+        root.nudge(-1);
+    }
+    accessible-action-set-value(value) => {
+        if value.is-float() {
+            Universe.set-ram(value.to-float());
+        }
+    }
+    function nudge(by: int) {
+        Universe.set-ram(clamp(Universe.ram + by, 1, Universe.ram-limit));
+    }
+    Rectangle {
+        height: 6px;
+        border-radius: 3px;
+        background: Paint.line;
+    }
+    Rectangle {
+        x: 0;
+        width: 9px + (parent.width - 18px) * root.share;
+        height: 6px;
+        border-radius: 3px;
+        background: root.tone;
+    }
+    Rectangle {
+        x: (parent.width - 18px) * root.share;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Paint.bg;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: root.tone;
+        }
+    }
+    keys := FocusScope {
+        property <bool> by-keyboard;
+        enabled: root.enabled;
+        focus-gained(reason) => {
+            self.by-keyboard = reason == FocusReason.tab-navigation || Frame.keyboard;
+        }
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow {
+                root.nudge(-1);
+                return accept;
+            }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow {
+                root.nudge(1);
+                return accept;
+            }
+            if event.text == Key.Home {
+                Universe.set-ram(1);
+                return accept;
+            }
+            if event.text == Key.End {
+                Universe.set-ram(Universe.ram-limit);
+                return accept;
+            }
+            reject
+        }
+        if keys.has-focus && keys.by-keyboard: Rectangle {
+            x: -4px;
+            width: parent.width + 8px;
+            border-width: 2px;
+            border-color: Paint.gold;
+            border-radius: 8px;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        function follow() {
+            Universe.set-ram(round(1 + clamp((self.mouse-x - 9px) / (self.width - 18px), 0, 1) * (Universe.ram-limit - 1)));
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                Frame.keyboard = false;
+                keys.focus();
+                self.follow();
+            }
+        }
+        moved => {
+            if self.pressed {
+                self.follow();
+            }
+        }
+    }
+}
+
+component Memory inherits Rectangle {
+    height: 55px;
+    Words {
+        x: 0;
+        y: 0;
+        text: "ОЗУ для игры";
+        font-weight: 640;
+    }
+    Words {
+        x: 119px;
+        y: 0;
+        text: Universe.ram-value;
+        font-weight: 690;
+        color: Paint.gold;
+    }
+    Words {
+        x: 0;
+        y: 26px;
+        width: parent.width * 0.47;
+        text: Universe.ram-hint;
+        overflow: elide;
+        font-size: 14px;
+        color: Paint.dim;
+    }
+    Rectangle {
+        x: parent.width - self.width;
+        width: parent.width * 0.51;
+        height: parent.height;
+        RamSlider {
+            x: 0;
+            y: 0;
+            width: parent.width - 89px;
+        }
+        Words {
+            x: 0;
+            y: 28px;
+            text: "1 ГБ";
+            font-size: 13px;
+            color: Paint.dim;
+        }
+        Words {
+            x: parent.width - 89px - self.width;
+            y: 28px;
+            text: Universe.ram-known ? Universe.ram-limit + " ГБ" : "";
+            font-size: 13px;
+            color: Paint.dim;
+        }
+        auto := Press {
+            x: parent.width - 69px;
+            y: 1px;
+            width: 69px;
+            height: 44px;
+            border-radius: 22px;
+            border-width: 1px;
+            border-color: Universe.ram-auto ? Paint.teal : Paint.line;
+            background: Universe.ram-auto || self.hover ? Paint.surface : transparent;
+            label: "Авто. По выбранным настройкам";
+            checkable: true;
+            checked: Universe.ram-auto;
+            enabled: Universe.ram-known;
+            clicked => {
+                Universe.auto-ram();
+            }
+            Words {
+                text: "Авто";
+                font-size: 14px;
+                font-weight: 590;
+                color: Universe.ram-auto || auto.hover ? Paint.teal : Paint.ink;
+            }
+        }
+    }
+}
+
+export component Choice inherits Press {
+    in property <[string]> options;
+    in property <int> current;
+    in property <string> name;
+    callback picked(int);
+    label: root.name + ": " + root.options[root.current];
+    accessible-role: combobox;
+    height: 44px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Paint.line;
+    background: Paint.surface;
+    clicked => {
+        list.show();
+    }
+    arrow(by) => {
+        root.picked(clamp(root.current + by, 0, root.options.length - 1));
+    }
+    Words {
+        x: 19px;
+        width: parent.width - 52px;
+        text: root.options[root.current];
+        overflow: elide;
+    }
+    Glyph {
+        x: parent.width - 28px;
+        size: 14px;
+        source: @image-url("icons/chevron.svg");
+        colorize: Paint.ink;
+    }
+    list := PopupWindow {
+        x: 0;
+        y: -(root.options.length * 40px + 18px);
+        width: root.width;
+        height: root.options.length * 40px + 12px;
+        close-policy: close-on-click;
+        Panel {
+            border-radius: 12px;
+            for option[index] in root.options: item := Press {
+                x: 6px;
+                y: 6px + index * 40px;
+                width: parent.width - 12px;
+                height: 40px;
+                border-radius: 8px;
+                ring-gap: -3px;
+                label: option;
+                background: self.hover ? #ffda910d : transparent;
+                init => {
+                    if index == root.current {
+                        self.take-focus();
+                    }
+                }
+                clicked => {
+                    root.picked(index);
+                    list.close();
+                }
+                Words {
+                    x: 13px;
+                    width: parent.width - 20px;
+                    text: option;
+                    overflow: elide;
+                    font-size: 15px;
+                    color: index == root.current ? Paint.gold : Paint.ink;
+                }
+            }
+        }
+    }
+}
+
+component ShaderBox inherits VerticalLayout {
+    property <bool> help;
+    padding-top: Room.tight ? 6px : 12px;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 12px;
+        Words {
+            text: "Шейдер-пак";
+        }
+        Choice {
+            name: "Шейдер-пак";
+            width: 270px;
+            options: Universe.shader-names;
+            current: Universe.shader;
+            picked(index) => {
+                Universe.pick-shader(index);
+            }
+        }
+        TextLink {
+            text: "Добавить ZIP";
+            clicked => {
+                Universe.add-pack();
+            }
+        }
+        TextLink {
+            text: root.help ? "Скрыть подсказку" : "Как добавить свой?";
+            size: 14px;
+            clicked => {
+                root.help = !root.help;
+            }
+        }
+    }
+    if root.help: HorizontalLayout {
+        padding-top: 6px;
+        alignment: start;
+        Paragraph {
+            width: 560px;
+            text: "Нажми «Добавить ZIP» и выбери архив без распаковки. Лаунчер положит его в папку shaderpacks и включит в игре.";
+            font-size: 14px;
+            tint: Paint.dim;
+        }
+        TextLink {
+            text: "Открыть папку";
+            size: 14px;
+            clicked => {
+                Universe.open-packs();
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    property <length> wide: min(Universe.graphics || !Universe.settings-ready ? 1110px : 760px, Frame.inner);
+    property <length> bar: Room.tight ? 62px : 73px;
+    property <length> room: root.height - root.bar - (Frame.lowest ? 30px : 42px);
+    property <length> start: !Universe.graphics && Universe.settings-ready ? clamp(Frame.height * 0.16, 54px, 200px) : Frame.lowest ? 0px : Room.tight ? 8px : 18px;
+
+    Flickable {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: Universe.settings-ready ? root.room : root.height - 46px;
+        content-height: max(self.height, column.preferred-height + root.start);
+        interactive: self.content-height > self.height;
+        column := VerticalLayout {
+            x: (root.width - root.wide) / 2;
+            y: root.start;
+            width: root.wide;
+            height: self.preferred-height;
+            alignment: LayoutAlignment.start;
+
+            HorizontalLayout {
+                Title {
+                    horizontal-stretch: 1;
+                    text: Universe.settings-title;
+                    font-size: clamp(Frame.width * 0.03, 32px, 54px);
+                }
+                Words {
+                    text: Universe.custom;
+                    font-size: 14px;
+                    color: Paint.gold;
+                }
+            }
+
+            if !Universe.settings-ready: HorizontalLayout {
+                padding-top: 24px;
+                spacing: 14px;
+                alignment: LayoutAlignment.start;
+                Words {
+                    text: Universe.settings-trouble == "" ? "Читаем настройки сборки…" : Universe.settings-trouble;
+                    color: Paint.dim;
+                }
+                if Universe.settings-trouble != "": TextLink {
+                    text: "Повторить";
+                    clicked => {
+                        Universe.reload-settings();
+                    }
+                }
+            }
+
+            if Universe.settings-ready && Universe.graphics: HorizontalLayout {
+                padding-top: Room.tight ? 12px : 19px;
+                padding-bottom: Room.tight ? 6px : 12px;
+                spacing: 10px;
+                for preset[index] in Universe.presets: PresetCard {
+                    horizontal-stretch: 1;
+                    preferred-width: 100px;
+                    preset: preset;
+                    clicked => {
+                        Universe.pick-preset(index);
+                    }
+                }
+            }
+
+            if Universe.settings-ready: VerticalLayout {
+                padding-top: !Universe.graphics ? 24px : Frame.lowest ? 4px : 10px;
+                Memory { }
+                if Universe.ram-warning != "": HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 100px;
+                        alignment: LayoutAlignment.center;
+                        Paragraph {
+                            text: Universe.ram-warning;
+                            leading: 1.5;
+                            tint: #ffcb98;
+                        }
+                    }
+                    if Universe.ram-advice != "": TextLink {
+                        text: Universe.ram-advice;
+                        clicked => {
+                            Universe.take-advice();
+                        }
+                    }
+                }
+                Rectangle {
+                    height: !Universe.graphics ? 16px : Frame.lowest ? 0px : 5px;
+                }
+                if Universe.graphics: Line { }
+            }
+
+            if Universe.settings-ready && Universe.graphics: HorizontalLayout {
+                spacing: Frame.narrow ? 28px : 48px;
+                Group {
+                    preferred-width: 100px;
+                    horizontal-stretch: 1;
+                    title: "Удобство и звук";
+                    rows: Universe.comfort;
+                }
+                Group {
+                    preferred-width: 100px;
+                    horizontal-stretch: 1;
+                    title: "Графика";
+                    rows: Universe.looks;
+                }
+            }
+            if Universe.settings-ready && Universe.graphics && Universe.shaders-on: ShaderBox { }
+        }
+    }
+
+    // The buttons follow the settings and stop above the footer.
+    if Universe.settings-ready: VerticalLayout {
+        x: (root.width - root.wide) / 2;
+        y: min(root.start + column.preferred-height, root.room);
+        width: root.wide;
+        height: root.bar;
+        padding-top: Room.tight ? 6px : 12px;
+        Line { }
+        HorizontalLayout {
+            padding-top: Room.tight ? 7px : 12px;
+            spacing: 12px;
+            if Universe.settings-status == "" && !Universe.changed: VerticalLayout {
+                alignment: center;
+                Plain {
+                    text: "Файлы и диагностика";
+                    size: 14px;
+                    inset: 0px;
+                    tone: Paint.dim;
+                    fill-hover: transparent;
+                    clicked => {
+                        Universe.open-care();
+                    }
+                }
+            }
+            Words {
+                horizontal-stretch: 1;
+                text: Universe.settings-status;
+                font-size: 14px;
+                color: Paint.dim;
+                overflow: elide;
+                accessible-role: text;
+            }
+            if Universe.changed: VerticalLayout {
+                alignment: center;
+                Plain {
+                    text: "Отменить";
+                    size: 14px;
+                    tone: Paint.dim;
+                    clicked => {
+                        Universe.undo-settings();
+                    }
+                }
+            }
+            Primary {
+                text: "Сохранить";
+                size: 14px;
+                enabled: Universe.changed && Universe.ram-known;
+                clicked => {
+                    Universe.save-settings();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        y: root.height - self.height - (Frame.lowest ? 10px : 18px);
+        width: self.preferred-width;
+        height: 17px;
+        spacing: 10px;
+        opacity: 0.82;
+        if Universe.project-build != "": Words {
+            text: "Сборка " + Universe.project-build;
+            font-size: 12px;
+            color: Paint.dim;
+        }
+        if Universe.project-build != "": Words {
+            text: "·";
+            font-size: 12px;
+            color: Paint.dim;
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            Words {
+                text: Universe.engine;
+                font-size: 12px;
+                color: Paint.dim;
+            }
+            if Universe.commit != "": Words {
+                text: "#" + Universe.commit;
+                font-family: "JetBrains Mono";
+                font-size: 11px;
+            }
+        }
+    }
+}

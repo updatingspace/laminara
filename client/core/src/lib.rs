@@ -1,6 +1,7 @@
 pub mod proto;
 
 pub mod account;
+pub mod album;
 pub mod backoff;
 pub mod config;
 pub mod endpoint;
@@ -8,6 +9,7 @@ pub mod error;
 pub mod features;
 pub mod gamelog;
 pub mod hostmem;
+pub mod identity;
 pub mod launch;
 pub mod machine;
 pub mod manifest;
@@ -17,6 +19,7 @@ pub mod privatefile;
 pub mod process;
 pub mod rpc;
 pub mod secrets;
+pub mod skins;
 pub mod slp;
 pub mod state;
 pub mod sync;

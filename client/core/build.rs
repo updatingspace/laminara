@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 fn main() {
     stamp_version();
+    println!("cargo:rerun-if-env-changed=UU_UPDATE_CHANNEL");
+    let channel = std::env::var("UU_UPDATE_CHANNEL").unwrap_or_else(|_| "stable".into());
+    assert!(matches!(channel.as_str(), "stable" | "preview"));
+    println!("cargo:rustc-env=UU_UPDATE_CHANNEL={channel}");
 
     let proto_root = PathBuf::from("../../proto");
     let files = [

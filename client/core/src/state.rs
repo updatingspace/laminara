@@ -17,7 +17,7 @@ use crate::proto::api::v1::{ProfileSummary, Tokens};
 use crate::proto::core::v1::{LauncherRelease, ObjectRef};
 use crate::sync::{self, SyncOutcome, SyncProgress};
 use crate::transport::Transport;
-use crate::update;
+use crate::update::{self, Package, UpdateTrouble, Verdict};
 
 pub struct Account {
     pub uuid: String,
@@ -52,6 +52,8 @@ const MANIFEST_ATTEMPTS: u32 = 3;
 const MANIFEST_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 const MANIFEST_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(4);
 
+const RELEASE_CHECK: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub struct Core {
     paths: LaminaraPaths,
     config: ArcSwap<ClientConfig>,
@@ -61,6 +63,7 @@ pub struct Core {
     client_token: String,
     machine_salt: Option<[u8; 32]>,
     machine_facts: tokio::sync::OnceCell<Arc<crate::machine::MachineFacts>>,
+    synced: std::sync::Mutex<Option<(String, String)>>,
     manifests: std::sync::Mutex<std::collections::HashMap<String, Arc<VerifiedManifest>>>,
 }
 
@@ -100,6 +103,7 @@ impl Core {
             client_token,
             machine_salt,
             machine_facts: tokio::sync::OnceCell::new(),
+            synced: std::sync::Mutex::new(None),
             manifests: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -296,6 +300,14 @@ impl Core {
         Ok(())
     }
 
+    /// The endpoint in use, or the first one before any reply.
+    pub fn current_endpoint_id(&self) -> Option<String> {
+        self.pool
+            .current_base_url()
+            .and_then(|base| self.pool.id_for(&base))
+            .or_else(|| Some(self.config.load().endpoints.first()?.id.clone()))
+    }
+
     pub fn base_url_for(&self, endpoint_id: &str) -> Option<String> {
         self.config
             .load()
@@ -390,6 +402,12 @@ impl Core {
         self.manifests.lock().ok()?.get(profile).cloned()
     }
 
+    pub fn synced_manifest(&self, profile: &str) -> Option<String> {
+        let synced = self.synced.lock().ok()?;
+        let (name, digest) = synced.as_ref()?;
+        (name == profile).then(|| digest.clone())
+    }
+
     pub fn profile_dir(&self, profile: &str) -> PathBuf {
         self.config.load().install_dir.join(profile)
     }
@@ -408,101 +426,52 @@ impl Core {
         }
     }
 
-    pub async fn check_update(
-        &self,
-        current_version: &str,
-    ) -> Result<Option<update::AvailableUpdate>, CoreError> {
-        let response = self.pool.check_update(current_version.to_string()).await?;
+    /// Asks for the signed release and compares it with this installation.
+    /// An empty, unsigned or missing answer is an error, not "up to date".
+    pub async fn check_release(&self, current: &str) -> Result<Verdict, UpdateTrouble> {
+        let asked = self.pool.check_update(current.to_string());
+        let response = tokio::time::timeout(RELEASE_CHECK, asked)
+            .await
+            .map_err(|_| UpdateTrouble::Unreachable("no answer in time".into()))??;
         if response.release.is_empty() {
-            return Ok(None);
+            return Err(UpdateTrouble::NotPublished);
         }
         let release: LauncherRelease = crate::manifest::verify_signed(
             &self.verifying_keys,
             &response.release,
             &response.signature,
-        )?;
-        if !update::is_newer(&release.version, current_version) {
-            return Ok(None);
+        )
+        .map_err(|_| UpdateTrouble::Untrusted)?;
+        if release.channel != update::CHANNEL {
+            return Err(UpdateTrouble::WrongChannel(release.channel));
         }
-
-        let layout = update::detect();
-        let Some(artifact) = update::artifact_for(&release, crate::platform::current(), &layout)
-        else {
-            return Ok(None);
-        };
-        let object = artifact
-            .object
-            .as_ref()
-            .ok_or_else(|| CoreError::Launch("release artifact has no object".into()))?;
-        let hash = object
-            .hash
-            .as_ref()
-            .ok_or_else(|| CoreError::Launch("release artifact has no hash".into()))?;
-
-        let installer_only =
-            artifact.kind == crate::proto::core::v1::LauncherArtifactKind::Installer as i32;
-        let blocked_reason = match &layout {
-            update::InstallLayout::Managed { reason } => Some(reason.clone()),
-            _ if installer_only => Some("установка через инсталлятор".into()),
-            _ => None,
-        };
-
-        Ok(Some(update::AvailableUpdate {
-            version: release.version.clone(),
-            notes: release.notes.clone(),
-            mandatory: !release.minimum_version.is_empty()
-                && update::compare(current_version, &release.minimum_version) < 0,
-            file_name: artifact.file_name.clone(),
-            size: object.size,
-            object_key: crate::manifest::object_key(hash.algo, &hash.value)?,
-            algo: hash.algo,
-            hash_hex: hex::encode(&hash.value),
-            can_install: blocked_reason.is_none(),
-            blocked_reason,
-        }))
+        update::judge(
+            &release,
+            current,
+            crate::platform::current(),
+            update::detect(),
+        )
     }
 
-    pub async fn apply_update(
+    /// Downloads into the folder next to the application and checks the hash.
+    pub async fn download_release(
         &self,
-        current_version: &str,
+        package: &Package,
         on_bytes: impl Fn(u64, u64) + Send + Sync,
-    ) -> Result<PathBuf, CoreError> {
-        let base = self.pool.current_base_url().ok_or(CoreError::NoEndpoint)?;
-        let response = self.pool.check_update(current_version.to_string()).await?;
-        if response.release.is_empty() {
-            return Err(CoreError::Launch("no launcher release published".into()));
-        }
-        let release: LauncherRelease = crate::manifest::verify_signed(
-            &self.verifying_keys,
-            &response.release,
-            &response.signature,
-        )?;
-        if !update::is_newer(&release.version, current_version) {
-            return Err(CoreError::Launch("already up to date".into()));
-        }
-
-        let layout = update::detect();
-        let target = layout
-            .target()
-            .ok_or_else(|| {
-                CoreError::Launch("this installation is managed and cannot self-update".into())
-            })?
-            .to_path_buf();
-        let artifact = update::artifact_for(&release, crate::platform::current(), &layout)
-            .ok_or_else(|| CoreError::Launch("no launcher build for this platform".into()))?;
-        if artifact.kind == crate::proto::core::v1::LauncherArtifactKind::Installer as i32 {
-            return Err(CoreError::Launch(
-                "this release ships an installer; run it manually".into(),
-            ));
-        }
-
-        let staging = update::staging_dir(&target);
-        let staged =
-            update::download_artifact(&self.transport, &base, artifact, &staging, on_bytes).await?;
-        let staged = update::stage_payload(artifact, &staged, &staging)?;
-        update::swap::apply(&layout, &staged)?;
-        let _ = std::fs::remove_dir_all(&staging);
-        Ok(update::relaunch_target(&layout))
+    ) -> Result<PathBuf, UpdateTrouble> {
+        let base = self
+            .pool
+            .current_base_url()
+            .ok_or_else(|| UpdateTrouble::Unreachable("no endpoint".into()))?;
+        let staging = update::staging_dir(package.target()?);
+        update::download_artifact(
+            &self.transport,
+            &base,
+            &package.artifact,
+            &staging,
+            on_bytes,
+        )
+        .await
     }
 
     pub async fn collect_garbage(&self) -> Result<u64, CoreError> {
@@ -514,7 +483,7 @@ impl Core {
     pub async fn verify_installed(&self, profile: &str) -> Result<Vec<String>, CoreError> {
         let profile_dir = self.profile_dir(profile);
         let state_dir = self.state_dir(profile);
-        offload(move || Ok(sync::verify_installed(&profile_dir, &state_dir))).await
+        offload(move || Ok(sync::verify_contents(&profile_dir, &state_dir))).await
     }
 
     pub async fn discard_broken(&self, profile: &str, deep: bool) -> Result<u64, CoreError> {
@@ -550,7 +519,9 @@ impl Core {
             .map(|t| t.max_parallel as usize)
             .unwrap_or(0);
         let selection = self.build_settings(profile).feature_selection;
-        sync::sync(
+        use sha2::{Digest, Sha256};
+        *self.synced.lock().unwrap() = None;
+        let outcome = sync::sync(
             sync::SyncPlan {
                 transport: &self.transport,
                 base_url: &base,
@@ -564,7 +535,10 @@ impl Core {
             },
             on_progress,
         )
-        .await
+        .await?;
+        let digest = hex::encode(Sha256::digest(&manifest.canonical));
+        *self.synced.lock().unwrap() = Some((profile.to_owned(), digest));
+        Ok(outcome)
     }
 
     pub async fn launch(
@@ -573,6 +547,8 @@ impl Core {
         session: &GameSession,
         authlib_jar: &Path,
         client_version: &str,
+        target: Option<&crate::launch::JoinTarget>,
+        jvm_args: Vec<String>,
     ) -> Result<tokio::process::Child, CoreError> {
         let profile_dir = self.profile_dir(profile);
         let state_dir = profile_dir.join(".laminara");
@@ -605,6 +581,10 @@ impl Core {
             &self.build_settings(profile).feature_selection,
         );
         extras.adopt_build(&manifest.manifest);
+        extras.jvm_args.extend(jvm_args);
+        if let Some(target) = target {
+            crate::launch::join_directly(&launch_profile, &mut extras, target);
+        }
 
         let authlib_jar = authlib_from(&profile_dir, authlib_jar)?;
 
@@ -679,18 +659,6 @@ impl Core {
         self.config.load().endpoints.clone()
     }
 
-    pub fn stale_update(&self) -> Option<String> {
-        self.config.load().stale_update.clone()
-    }
-
-    pub fn remember_stale_update(&self, version: &str) -> Result<(), CoreError> {
-        let mut next = ClientConfig::clone(&self.config.load());
-        next.stale_update = Some(version.to_string());
-        next.save(&self.paths.config_file())?;
-        self.config.store(Arc::new(next));
-        Ok(())
-    }
-
     pub fn build_settings(&self, profile: &str) -> crate::config::BuildSettings {
         self.config
             .load()
@@ -707,7 +675,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         let mut next = ClientConfig::clone(&self.config.load());
         let entry = next.build_settings.entry(profile.to_string()).or_default();
-        entry.max_memory_mb = max_memory_mb.map(|m| m.clamp(512, 65536));
+        entry.max_memory_mb = max_memory_mb.map(|m| m.clamp(512, 1 << 20));
         next.save(&self.paths.config_file())?;
         self.config.store(Arc::new(next));
         Ok(())
@@ -878,7 +846,6 @@ mod tests {
                 jvm_tuning: Vec::new(),
                 default_memory_mb: 4096,
                 build_settings: std::collections::HashMap::new(),
-                stale_update: None,
                 game_console: false,
             },
         )
@@ -912,7 +879,7 @@ mod tests {
         let authlib = tmp.path().join("authlib.jar");
 
         let error = core
-            .launch("test", &session, &authlib, "test")
+            .launch("test", &session, &authlib, "test", None, Vec::new())
             .await
             .unwrap_err();
         assert!(
@@ -926,7 +893,7 @@ mod tests {
                 std::fs::write(&marker, b"").unwrap();
             }
             let error = core
-                .launch("test", &session, &authlib, "test")
+                .launch("test", &session, &authlib, "test", None, Vec::new())
                 .await
                 .unwrap_err();
             assert!(
@@ -945,7 +912,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(state_dir.join("missing"), &marker).unwrap();
             let error = core
-                .launch("test", &session, &authlib, "test")
+                .launch("test", &session, &authlib, "test", None, Vec::new())
                 .await
                 .unwrap_err();
             assert!(
@@ -957,7 +924,7 @@ mod tests {
         }
 
         let error = core
-            .launch("test", &session, &authlib, "test")
+            .launch("test", &session, &authlib, "test", None, Vec::new())
             .await
             .unwrap_err();
         assert!(
@@ -976,7 +943,7 @@ mod tests {
 
         std::fs::write(&state_dir, b"not a directory").unwrap();
         let error = core
-            .launch("test", &session, &authlib, "test")
+            .launch("test", &session, &authlib, "test", None, Vec::new())
             .await
             .unwrap_err();
         assert!(
@@ -1103,17 +1070,19 @@ mod tests {
         let core = test_core(tmp.path());
         let profile = core.profile_dir("Adventure");
         std::fs::create_dir_all(profile.join(".laminara")).unwrap();
-        write_ledger(&profile, &["intact", "tampered", "missing"]);
+        let expected = blake3::hash(b"intact").to_hex().to_string();
+        write_ledger(&profile, &[&expected, &expected, "missing"]);
 
         for (name, contents) in [
             ("file0.bin", &b"intact"[..]),
-            ("file1.bin", &b"tampered"[..]),
+            ("file1.bin", &b"broken"[..]),
         ] {
             let path = profile.join("mods").join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, contents).unwrap();
         }
         sync::set_mode(&profile.join("mods/file0.bin"), 0o444);
+        sync::set_mode(&profile.join("mods/file1.bin"), 0o444);
 
         let mut broken = core.verify_installed("Adventure").await.unwrap();
         broken.sort();

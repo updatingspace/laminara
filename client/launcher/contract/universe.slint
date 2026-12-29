@@ -1,0 +1,244 @@
+export enum Page { welcome, home, settings, profile }
+
+export enum LoginStep { intro, waiting }
+
+export struct Photo {
+    first: string,
+    second: string,
+    story: string,
+    date: string,
+    caption: string,
+    sun: color,
+    shade: color,
+}
+
+export struct World {
+    id: string,
+    name: string,
+    detail: string,
+    title: string,
+    about: string,
+    online: string,
+    known: bool,
+    spoken: string,
+    current: bool,
+}
+
+export struct Person {
+    handle: string,
+    name: string,
+    face: image,
+    current: bool,
+}
+
+export struct Preset {
+    name: string,
+    detail: string,
+    cost: string,
+    chosen: bool,
+    enabled: bool,
+}
+
+export struct Switchable {
+    index: int,
+    title: string,
+    on: bool,
+    enabled: bool,
+    need: string,
+}
+
+export struct Day {
+    label: string,
+    spoken: string,
+    height: length,
+}
+
+export global Universe {
+    in property <Page> page: Page.welcome;
+    in property <bool> demo;
+    in property <bool> still;
+    in property <image> shadow;
+    in property <bool> title-bar-inside;
+
+    // Album
+    in property <image> backdrop;
+    in property <image> backdrop-empty;
+    in property <int> backdrop-turn;
+    in property <Photo> photo;
+    in property <[int]> icons;
+    in property <[string]> captions;
+    in property <int> current-photo;
+    callback show-photo(int);
+    callback step-photo(int);
+    callback show-origin();
+    callback resized(length, length);
+
+    // Accounts
+    in property <[Person]> people;
+    in property <string> nickname;
+    in property <image> face;
+    in property <bool> accounts-open;
+    in property <length> identity-from;
+    in property <duration> identity-time;
+    in property <int> identity-turn;
+    callback toggle-accounts();
+    callback close-accounts();
+    callback choose-account(string, int);
+    callback sign-out(string);
+    callback add-account();
+
+    // Sign-in
+    in property <LoginStep> login-step;
+    in property <bool> login-adding;
+    /// The active login has ended: the same account may confirm it again.
+    in property <bool> login-renewing;
+    in property <bool> login-qr;
+    in property <string> login-code;
+    in property <string> login-status;
+    in property <string> login-notice;
+    in property <bool> login-ready;
+    in property <image> qr;
+    in property <string> note;
+    callback begin-login(bool);
+    callback open-approval();
+    callback cancel-login();
+
+    // Worlds
+    in property <[World]> worlds;
+    in property <World> world;
+    in property <bool> has-world;
+    in property <string> catalogue-trouble;
+    in property <string> play-label;
+    in-out property <bool> worlds-open;
+    callback choose-world(string);
+    callback about-world(string);
+    callback reload-worlds();
+    callback stop-game();
+
+    in property <bool> has-notice;
+    in property <string> notice-title;
+    in property <string> notice-when;
+    in property <string> notice-text;
+    in property <string> notice-note;
+    in-out property <bool> notice-open;
+
+    // Project settings
+    in property <string> settings-title;
+    in property <bool> settings-ready;
+    in property <string> settings-trouble;
+    in property <bool> graphics;
+    in property <string> custom;
+    in property <[Preset]> presets;
+    in property <[Switchable]> comfort;
+    in property <[Switchable]> looks;
+    in property <int> ram;
+    in property <int> ram-limit: 1;
+    in property <bool> ram-known;
+    in property <bool> ram-auto;
+    in property <string> ram-value;
+    in property <string> ram-hint;
+    in property <string> ram-warning;
+    in property <string> ram-advice;
+    in property <bool> shaders-on;
+    in property <[string]> shader-names;
+    in property <int> shader;
+    in property <bool> changed;
+    in property <string> settings-status;
+    in property <string> project-build;
+    in property <string> engine;
+    in property <string> commit;
+    callback pick-preset(int);
+    callback flip(int);
+    callback set-ram(int);
+    callback auto-ram();
+    callback take-advice();
+    callback pick-shader(int);
+    callback add-pack();
+    callback open-packs();
+    callback undo-settings();
+    callback save-settings();
+    callback reload-settings();
+    callback open-care();
+
+    // Profile
+    in property <image> stage;
+    in property <image> figure;
+    in property <int> degrees;
+    in property <bool> paused;
+    in property <string> id-info;
+    in property <bool> has-stats;
+    in property <string> stats-trouble;
+    in property <string> hours;
+    in property <string> distance;
+    in property <string> awards;
+    in property <string> week-total;
+    in property <[Day]> week;
+    in property <string> profile-status;
+    callback stage-size(length, length, length);
+    callback turn(int);
+    callback grab();
+    callback drag(length);
+    callback release();
+    callback toggle-motion();
+    callback reload-stats();
+
+    in property <bool> editing;
+    in property <bool> licensed;
+    in-out property <int> source: 1;
+    in property <bool> slim;
+    in property <bool> skin-changed;
+    in property <bool> skin-busy;
+    in property <string> skin-status;
+    callback edit-skin();
+    callback pick-source(int);
+    callback use-licence();
+    callback pick-png();
+    callback look-up(string);
+    callback set-slim(bool);
+    callback cancel-skin();
+    callback save-skin();
+
+    // Dialog
+    in property <bool> dialog-open;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in property <string> dialog-action;
+    in property <string> dialog-second;
+    callback dialog-act();
+    callback dialog-act-second();
+    callback close-dialog();
+
+    // Files and diagnostics
+    in property <bool> care-open;
+    in property <string> care-status;
+    in property <string> install-dir;
+    in property <bool> game-console;
+    callback close-care();
+    callback check-files();
+    callback tidy();
+    callback flip-console();
+    callback pick-install-dir();
+
+    callback open(Page);
+}
+
+/// The start window. It knows about the check and nothing about accounts.
+export global Loader {
+    in property <image> scene;
+    in property <image> mark;
+    /// 0 the launcher, 1 the media. Only the view depends on it.
+    in property <int> tab;
+    in property <string> title;
+    in property <string> left;
+    in property <string> right;
+    in property <string> percent;
+    in property <float> fraction;
+    /// The amount is unknown: the bar runs and shows no share.
+    in property <bool> moving;
+    in property <float> sweep;
+    in property <bool> failed;
+    callback pick(int);
+    callback retry();
+    callback leave();
+    callback drag();
+}
