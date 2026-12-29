@@ -149,6 +149,7 @@ enum LogReport {
 enum SyncShown {
     Planning,
     Downloading,
+    Updating,
     Done,
     Launching,
 }
@@ -638,7 +639,7 @@ impl App {
         };
         self.render();
         let current = |app: &App| app.model.borrow().sync_run == run;
-        let synced = self.sync(name.clone(), run, SyncShown::Launching).await;
+        let synced = self.sync(name.clone(), run, SyncShown::Updating).await;
         if !current(self) {
             return;
         }
@@ -651,6 +652,60 @@ impl App {
             self.back_home();
             return;
         }
+        let Some(stop) = loader::update_stop() else {
+            return;
+        };
+        let state = self.state.clone();
+        let progress = latest_on_ui(move |app, stage| {
+            let mut model = app.model.borrow_mut();
+            if model.sync_run != run {
+                return;
+            }
+            let Some(sync) = model.sync.as_mut() else {
+                return;
+            };
+            if sync.stage != SyncShown::Updating {
+                return;
+            }
+            let label = loader::lines(crate::preload::Part::App, &stage, None);
+            sync.current_path = Some(label.title);
+            sync.files_total = 0;
+            sync.bytes_per_second = None;
+            sync.seconds_left = None;
+            (sync.bytes_done, sync.bytes_total) = match stage {
+                crate::preload::Stage::Loading { done, total, .. } => (done, total.unwrap_or(0)),
+                _ => (0, 0),
+            };
+            drop(model);
+            app.render();
+        });
+        let update =
+            on_core(async move { crate::preload::before_play(&state, &stop, progress).await })
+                .await;
+        if matches!(update, Ok(true)) {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        if !current(self) {
+            return;
+        }
+        if self.model.borrow().cancel_requested {
+            self.back_home();
+            return;
+        }
+        if let Err(trouble) = update {
+            let (title, help) = loader::excuse(&trouble);
+            self.sync_failed(Problem {
+                message: format!("{title}. {help}"),
+                retry: Some(RetryAction::Play(name)),
+            });
+            return;
+        }
+        if let Some(sync) = self.model.borrow_mut().sync.as_mut() {
+            sync.stage = SyncShown::Launching;
+            sync.current_path = None;
+        }
+        self.render();
         let state = self.state.clone();
         let target = name.clone();
         let plan = self.model.borrow().plan.clone();
@@ -1174,13 +1229,14 @@ fn render_sync(store: &Store<'_>, model: &ModelState) {
         match stage {
             SyncShown::Planning => "Проверка файлов",
             SyncShown::Downloading => "Загрузка",
+            SyncShown::Updating => "Обновление лаунчера",
             SyncShown::Done => "Установлено",
             SyncShown::Launching => "Проверяю файлы и запускаю игру",
         }
         .into(),
     );
     store.set_cancelling(model.cancel_requested);
-    store.set_sync_cancellable(stage != SyncShown::Launching);
+    store.set_sync_cancellable(!matches!(stage, SyncShown::Updating | SyncShown::Launching));
     store.set_sync_build(model.selected.clone().unwrap_or_default().into());
     let fraction = sync
         .filter(|sync| sync.bytes_total > 0)

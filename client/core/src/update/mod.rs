@@ -3,7 +3,7 @@ pub mod swap;
 
 use crate::proto::core::v1::{LauncherArtifact, LauncherArtifactKind, LauncherRelease, Platform};
 
-pub use layout::{detect, staging_dir, InstallLayout};
+pub use layout::{InstallLayout, detect, staging_dir};
 
 pub fn relaunch_target(layout: &InstallLayout) -> PathBuf {
     let Some(target) = layout.target() else {
@@ -66,7 +66,11 @@ impl From<CoreError> for UpdateTrouble {
             CoreError::Transport(why) if why.starts_with("http ") => Self::ServerFailed(why),
             CoreError::Transport(why) => Self::Unreachable(why),
             CoreError::NoEndpoint => Self::Unreachable("no endpoint".into()),
-            CoreError::App { code, .. } if code == "unavailable" => Self::NotPublished,
+            CoreError::App { code, .. }
+                if matches!(code.as_str(), "unavailable" | "deadline_exceeded") =>
+            {
+                Self::Unreachable(code)
+            }
             CoreError::Untrusted => Self::Untrusted,
             CoreError::Io(why) => Self::Storage(why),
             other => Self::ServerFailed(other.to_string()),
@@ -260,7 +264,7 @@ pub fn compare(a: &str, b: &str) -> i32 {
     0
 }
 
-use crate::error::{describe, CoreError};
+use crate::error::{CoreError, describe};
 use crate::transport::Transport;
 use std::path::{Path, PathBuf};
 

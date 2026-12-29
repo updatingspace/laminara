@@ -278,6 +278,10 @@ pub(crate) fn run(state: Arc<AppState>) -> Result<(), slint::PlatformError> {
     result
 }
 
+pub(super) fn update_stop() -> Option<Arc<Stop>> {
+    LOADER.with(|slot| slot.borrow().as_ref().map(|loader| loader.stop.clone()))
+}
+
 fn with_loader(work: impl FnOnce(&Rc<Loader>)) {
     let loader = LOADER.with(|slot| slot.borrow().clone());
     if let Some(loader) = loader {

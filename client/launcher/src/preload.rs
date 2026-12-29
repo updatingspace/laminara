@@ -22,7 +22,7 @@ const FIRST_SIGN: Duration = Duration::from_secs(30);
 /// Releases may change while one is being downloaded, but not forever.
 const ROUNDS: usize = 4;
 
-/// The application and its resources are confirmed as current.
+/// The application has passed the startup checks.
 pub struct Ready(());
 
 pub enum Outcome {
@@ -119,11 +119,70 @@ pub(crate) async fn run(
             updated: std::env::var(UPDATED_TO).as_deref() == Ok(VERSION),
         },
     );
-    media(state, &report).await?;
+    match media(state, &report).await {
+        Err(Trouble::Media(AlbumTrouble::Unreachable(_) | AlbumTrouble::Interrupted(_))) => {
+            // Album::open can always use the images embedded in the binary.
+            report(Part::Media, Stage::Done { updated: false });
+        }
+        other => other?,
+    }
     if stop.requested() {
         return Err(Trouble::Closed);
     }
     Ok(Outcome::Ready(Ready(())))
+}
+
+fn storage(error: std::io::Error) -> UpdateTrouble {
+    UpdateTrouble::Storage(error.to_string())
+}
+
+// Keep a separate marker per installed version and channel. A failed
+// handover must not clear the obligation for the version we return to.
+fn pending_file(dir: &Path) -> PathBuf {
+    dir.join(format!("pending-update-{}-{VERSION}", update::CHANNEL))
+}
+
+fn release_policy(
+    dir: &Path,
+    result: Result<Verdict, UpdateTrouble>,
+) -> Result<Option<Verdict>, UpdateTrouble> {
+    let pending = pending_file(dir);
+    match &result {
+        Ok(Verdict::Current) => match std::fs::remove_file(pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage(error)),
+        },
+        Ok(Verdict::Newer(_))
+        | Err(
+            UpdateTrouble::NoPackage { .. }
+            | UpdateTrouble::Managed { .. }
+            | UpdateTrouble::Installer { .. },
+        ) => {
+            // The marker itself is the record, including after an interrupted write.
+            match std::fs::File::create_new(pending) {
+                Ok(file) => file.sync_all().map_err(storage)?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(storage(error)),
+            }
+        }
+        Err(error) => {
+            let outage = match error {
+                UpdateTrouble::Unreachable(why) => !why.starts_with("decode:"),
+                UpdateTrouble::ServerFailed(why) => matches!(
+                    why.strip_prefix("http ")
+                        .and_then(|status| status.split_whitespace().next()),
+                    Some("502" | "503" | "504")
+                ),
+                _ => false,
+            };
+            if outage && !pending.try_exists().map_err(storage)? {
+                tracing::warn!("проверка версии недоступна, известных обновлений нет");
+                return Ok(None);
+            }
+        }
+    }
+    result.map(Some)
 }
 
 /// True when the new version has taken over.
@@ -135,17 +194,18 @@ async fn application(
 ) -> Result<bool, Trouble> {
     for _ in 0..ROUNDS {
         report(Part::App, Stage::Checking);
-        let package = match state.core.check_release(VERSION).await? {
-            Verdict::Current => return Ok(false),
-            Verdict::Newer(package) => package,
-        };
+        let lock = Lock::take(&state.data_dir)?;
+        let package =
+            match release_policy(&state.data_dir, state.core.check_release(VERSION).await)? {
+                None | Some(Verdict::Current) => return Ok(false),
+                Some(Verdict::Newer(package)) => package,
+            };
         if expected.as_ref() == Some(&package.version) {
             return Err(Trouble::StillOld {
                 wanted: package.version.clone(),
             });
         }
         tracing::info!(version = %package.version, "есть новая версия лаунчера");
-        let lock = Lock::take(&state.data_dir)?;
         let loaded = state
             .core
             .download_release(&package, |done, total| {
@@ -164,8 +224,8 @@ async fn application(
         }
         // The set may have changed on the server while it was on the way.
         report(Part::App, Stage::Verifying);
-        match state.core.check_release(VERSION).await? {
-            Verdict::Newer(now) if now.matches(&package) => {}
+        match release_policy(&state.data_dir, state.core.check_release(VERSION).await)? {
+            Some(Verdict::Newer(now)) if now.matches(&package) => {}
             _ => continue,
         }
         let file = loaded?;
@@ -176,6 +236,21 @@ async fn application(
         return Ok(true);
     }
     Err(UpdateTrouble::ServerFailed("the release changes all the time".into()).into())
+}
+
+pub(crate) async fn before_play(
+    state: &AppState,
+    stop: &Arc<Stop>,
+    report: impl Fn(Stage) + Send + Sync,
+) -> Result<bool, Trouble> {
+    if crate::commands::DEMO {
+        return Ok(false);
+    }
+    let running = state.game.lock().await;
+    if running.is_some() {
+        return Err(Trouble::Busy);
+    }
+    application(state, None, stop, &|_, stage| report(stage)).await
 }
 
 async fn install(
@@ -360,6 +435,58 @@ impl Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outage_only_allows_play_before_a_known_update() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let offline = || Err(UpdateTrouble::Unreachable("timeout".into()));
+        assert!(release_policy(dir, offline()).unwrap().is_none());
+        assert!(
+            release_policy(
+                dir,
+                Err(UpdateTrouble::ServerFailed(
+                    "http 503 Service Unavailable".into()
+                ))
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(release_policy(dir, Err(UpdateTrouble::ServerFailed("http 403".into()))).is_err());
+        assert!(
+            release_policy(
+                dir,
+                Err(UpdateTrouble::Unreachable("decode: malformed".into()))
+            )
+            .is_err()
+        );
+        assert!(release_policy(dir, Err(UpdateTrouble::Untrusted)).is_err());
+        assert!(release_policy(dir, Err(UpdateTrouble::WrongChannel("preview".into()))).is_err());
+        assert!(release_policy(dir, Err(UpdateTrouble::NotPublished)).is_err());
+        let newer = Verdict::Newer(Box::new(Package {
+            version: "99.0.0".into(),
+            artifact: Default::default(),
+            layout: update::InstallLayout::Managed {
+                reason: "test".into(),
+            },
+        }));
+        assert!(matches!(
+            release_policy(dir, Ok(newer)),
+            Ok(Some(Verdict::Newer(_)))
+        ));
+        // Reopening the directory simulates the next process after a failed download.
+        let reopened = dir.canonicalize().unwrap();
+        assert!(release_policy(&reopened, offline()).is_err());
+        assert!(release_policy(&reopened, Err(UpdateTrouble::Damaged)).is_err());
+        assert!(release_policy(&reopened, offline()).is_err());
+        release_policy(&reopened, Ok(Verdict::Current)).unwrap();
+        assert!(release_policy(dir, offline()).unwrap().is_none());
+        let installer = UpdateTrouble::Installer {
+            version: "99.0.0".into(),
+        };
+        assert!(release_policy(dir, Err(installer)).is_err());
+        assert!(release_policy(dir, offline()).is_err());
+    }
 
     #[test]
     fn a_second_copy_does_not_update_at_the_same_time() {
