@@ -103,22 +103,7 @@ impl SecretFile {
 
     /// The draft is closed to others from its first byte.
     fn write(&self, text: &[u8]) -> std::io::Result<()> {
-        use std::io::Write;
-        let draft = self
-            .path
-            .with_extension(format!("{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&draft);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&draft)?;
-        file.write_all(text)?;
-        file.sync_all()?;
-        std::fs::rename(&draft, &self.path)
+        laminara_core::privatefile::write(&self.path, text)
     }
 
     fn get(&self, name: &str) -> Result<Option<String>, String> {
@@ -198,7 +183,8 @@ pub struct AuthManager {
     vault: Vault,
     /// A rotation invalidates the previous secret immediately. If the vault
     /// fails to write, never send its obsolete token again during this run.
-    pending_refresh: Mutex<HashMap<String, Zeroizing<String>>>,
+    pending_secrets: Mutex<HashMap<String, Zeroizing<String>>>,
+    pub(crate) save_requested: tokio::sync::Notify,
     pending_game: Mutex<Option<(Instant, String)>>,
     last_activity: Mutex<Option<Instant>>,
     pub operation: tokio::sync::Mutex<()>,
@@ -255,46 +241,76 @@ impl AuthManager {
         format!("{endpoint_id}:{uuid}:yggdrasil")
     }
 
+    async fn save_secret(&self, key: String, value: &str) -> Result<(), String> {
+        self.vault.store(key.clone(), value.into()).await?;
+        self.pending_secrets.lock().unwrap().remove(&key);
+        Ok(())
+    }
+
+    async fn read_secret(&self, key: String) -> Result<Option<String>, String> {
+        if let Some(value) = self.pending_secrets.lock().unwrap().get(&key) {
+            return Ok(Some(value.to_string()));
+        }
+        self.vault.load(key).await
+    }
+
     pub async fn store_refresh(
         &self,
         endpoint_id: &str,
         uuid: &str,
         refresh: &str,
     ) -> Result<(), String> {
-        let key = Self::entry(endpoint_id, uuid);
-        self.vault.store(key.clone(), refresh.into()).await?;
-        self.pending_refresh.lock().unwrap().remove(&key);
-        Ok(())
+        self.save_secret(Self::entry(endpoint_id, uuid), refresh)
+            .await
+    }
+
+    fn defer_save(&self, key: String, secret: String) {
+        self.pending_secrets
+            .lock()
+            .unwrap()
+            .insert(key, Zeroizing::new(secret));
+        self.save_requested.notify_waiters();
     }
 
     pub async fn keep_refresh(&self, endpoint_id: &str, uuid: &str, refresh: &str) {
         if let Err(e) = self.store_refresh(endpoint_id, uuid, refresh).await {
-            self.pending_refresh.lock().unwrap().insert(
-                Self::entry(endpoint_id, uuid),
-                Zeroizing::new(refresh.into()),
-            );
-            tracing::warn!("refresh token save failed for {uuid}: {e}");
+            self.defer_save(Self::entry(endpoint_id, uuid), refresh.into());
+            tracing::warn!("refresh token save failed: {e}");
         }
     }
 
-    pub fn needs_refresh_save(&self) -> bool {
+    pub fn needs_game_save(&self) -> bool {
         self.identity().is_some_and(|(endpoint, uuid, _)| {
-            self.pending_refresh
+            self.pending_secrets
                 .lock()
                 .unwrap()
-                .contains_key(&Self::entry(&endpoint, &uuid))
+                .contains_key(&Self::game_entry(&endpoint, &uuid))
+        })
+    }
+
+    pub fn needs_secret_save(&self) -> bool {
+        self.identity().is_some_and(|(endpoint, uuid, _)| {
+            let pending = self.pending_secrets.lock().unwrap();
+            pending.contains_key(&Self::entry(&endpoint, &uuid))
+                || pending.contains_key(&Self::game_entry(&endpoint, &uuid))
         })
     }
 
     /// The caller holds the account operation lock. Never re-save a signed-out login.
-    pub async fn retry_refresh_save(&self) {
+    pub async fn retry_secret_save(&self) {
         let Some((endpoint, uuid, _)) = self.identity() else {
             return;
         };
-        let key = Self::entry(&endpoint, &uuid);
-        let pending = self.pending_refresh.lock().unwrap().get(&key).cloned();
-        if let Some(refresh) = pending {
-            self.keep_refresh(&endpoint, &uuid, &refresh).await;
+        for key in [
+            Self::entry(&endpoint, &uuid),
+            Self::game_entry(&endpoint, &uuid),
+        ] {
+            let value = self.pending_secrets.lock().unwrap().get(&key).cloned();
+            if let Some(value) = value
+                && let Err(error) = self.save_secret(key, &value).await
+            {
+                tracing::warn!(%error, "повторное сохранение входа отложено");
+            }
         }
     }
 
@@ -307,18 +323,61 @@ impl AuthManager {
         endpoint_id: &str,
         uuid: &str,
     ) -> Result<Option<String>, String> {
-        let key = Self::entry(endpoint_id, uuid);
-        if let Some(refresh) = self.pending_refresh.lock().unwrap().get(&key) {
-            return Ok(Some(refresh.to_string()));
-        }
-        self.vault.load(key).await
+        self.read_secret(Self::entry(endpoint_id, uuid)).await
+    }
+
+    pub async fn store_login(
+        &self,
+        endpoint_id: &str,
+        refresh: &str,
+        game: &GameSession,
+    ) -> Result<(), String> {
+        let pair = format!("{}\n{}", game.access_token, game.client_token);
+        self.change_login(endpoint_id, &game.uuid, Some((refresh.into(), pair)))
+            .await
     }
 
     pub async fn clear_account(&self, endpoint_id: &str, uuid: &str) -> Result<(), String> {
-        let key = Self::entry(endpoint_id, uuid);
-        self.vault.delete(key.clone()).await?;
-        self.pending_refresh.lock().unwrap().remove(&key);
-        self.vault.delete(Self::game_entry(endpoint_id, uuid)).await
+        self.change_login(endpoint_id, uuid, None).await
+    }
+
+    async fn change_login(
+        &self,
+        endpoint_id: &str,
+        uuid: &str,
+        login: Option<(String, String)>,
+    ) -> Result<(), String> {
+        let refresh = Self::entry(endpoint_id, uuid);
+        let game = Self::game_entry(endpoint_id, uuid);
+        if let Vault::File(file) = &self.vault {
+            // Both records share a file. Never persist half of a new login.
+            let file = file.clone();
+            let keys = (refresh.clone(), game.clone());
+            offload(move || {
+                file.change(|secrets| match login {
+                    Some((token, pair)) => {
+                        secrets.insert(keys.0, token);
+                        secrets.insert(keys.1, pair);
+                    }
+                    None => {
+                        secrets.remove(&keys.0);
+                        secrets.remove(&keys.1);
+                    }
+                })
+            })
+            .await?;
+        } else if let Some((token, pair)) = login {
+            self.save_secret(refresh, &token).await?;
+            return self.save_secret(game, &pair).await;
+        } else {
+            self.vault.delete(refresh.clone()).await?;
+            self.pending_secrets.lock().unwrap().remove(&refresh);
+            self.vault.delete(game.clone()).await?;
+        }
+        let mut pending = self.pending_secrets.lock().unwrap();
+        pending.remove(&refresh);
+        pending.remove(&game);
+        Ok(())
     }
 
     pub async fn store_game(
@@ -328,12 +387,28 @@ impl AuthManager {
         access: &str,
         client: &str,
     ) -> Result<(), String> {
-        self.vault
-            .store(
-                Self::game_entry(endpoint_id, uuid),
-                format!("{access}\n{client}"),
-            )
-            .await
+        self.save_secret(
+            Self::game_entry(endpoint_id, uuid),
+            &format!("{access}\n{client}"),
+        )
+        .await
+    }
+
+    /// A successful server rotation makes the previous game token obsolete
+    /// immediately. Keep the new pair even if persistence has to be retried.
+    pub async fn keep_rotated_game(
+        &self,
+        endpoint: &str,
+        game: &GameSession,
+    ) -> Result<(), String> {
+        self.finish_game_renewal(game);
+        let key = Self::game_entry(endpoint, &game.uuid);
+        let pair = format!("{}\n{}", game.access_token, game.client_token);
+        if let Err(error) = self.save_secret(key.clone(), &pair).await {
+            self.defer_save(key, pair);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn load_game(&self, endpoint_id: &str, uuid: &str) -> Option<(String, String)> {
@@ -351,7 +426,9 @@ impl AuthManager {
         endpoint_id: &str,
         uuid: &str,
     ) -> Result<Option<(String, String)>, String> {
-        let raw = self.vault.load(Self::game_entry(endpoint_id, uuid)).await?;
+        let raw = self
+            .read_secret(Self::game_entry(endpoint_id, uuid))
+            .await?;
         Ok(raw.and_then(|raw| {
             let (access, client) = raw.split_once('\n')?;
             Some((access.to_string(), client.to_string()))
@@ -479,15 +556,21 @@ mod tests {
         let path = dir.path().join("logins.json");
         let auth = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
         auth.store_refresh("main", "alice", "old").await.unwrap();
-        let draft = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::create_dir(&draft).unwrap();
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
         auth.keep_refresh("main", "alice", "new").await;
         assert_eq!(
             auth.load_refresh("main", "alice").await.as_deref(),
             Some("new")
         );
         assert!(auth.load_refresh("other", "alice").await.is_none());
-        std::fs::remove_dir(&draft).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        assert_eq!(
+            auth.load_refresh("main", "alice").await.as_deref(),
+            Some("new")
+        );
         auth.keep_refresh("main", "alice", "next").await;
         assert_eq!(
             auth.load_refresh("main", "alice").await.as_deref(),
@@ -495,6 +578,39 @@ mod tests {
         );
         auth.clear_account("main", "alice").await.unwrap();
         assert!(auth.load_refresh("main", "alice").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_login_and_sign_out_supersede_deferred_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logins.json");
+        let auth = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
+        let game = GameSession {
+            uuid: "alice".into(),
+            name: "Alice".into(),
+            access_token: "game".into(),
+            client_token: "client".into(),
+        };
+        let defer_both = || {
+            auth.defer_save(AuthManager::entry("main", "alice"), "obsolete".into());
+            auth.defer_save(
+                AuthManager::game_entry("main", "alice"),
+                "obsolete\nclient".into(),
+            );
+        };
+        auth.store_refresh("main", "bob", "untouched")
+            .await
+            .unwrap();
+        defer_both();
+        auth.store_login("main", "valid", &game).await.unwrap();
+        assert_eq!(auth.load_refresh("main", "alice").await.unwrap(), "valid");
+        assert_eq!(auth.load_game("main", "alice").await.unwrap().0, "game");
+        defer_both();
+        auth.clear_account("main", "alice").await.unwrap();
+        assert!(auth.load_refresh("main", "alice").await.is_none());
+        assert!(auth.load_game("main", "alice").await.is_none());
+        assert_eq!(auth.load_refresh("main", "bob").await.unwrap(), "untouched");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

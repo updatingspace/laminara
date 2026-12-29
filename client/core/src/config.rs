@@ -104,16 +104,10 @@ impl ClientConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CoreError::Config(e.to_string()))?;
-        }
         let text =
             serde_json::to_string_pretty(self).map_err(|e| CoreError::Config(e.to_string()))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        crate::privatefile::write(&tmp, text.as_bytes())
-            .map_err(|e| CoreError::Config(e.to_string()))?;
-        std::fs::rename(&tmp, path).map_err(|e| CoreError::Config(e.to_string()))?;
-        Ok(())
+        crate::privatefile::write(path, text.as_bytes())
+            .map_err(|e| CoreError::Config(e.to_string()))
     }
 
     fn parse_key(value: &str) -> Result<VerifyingKey, CoreError> {

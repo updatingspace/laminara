@@ -638,6 +638,74 @@ mod tests {
         assert!(state.auth.activity_access(start, 1).is_some());
     }
 
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn game_rotation_survives_a_local_write_failure() {
+        use crate::auth::{AuthManager, SecretFile, Vault};
+        use std::{fs, time::Duration};
+        let url = crate::universe::mock::session_api(|route, _, body| {
+            assert_eq!(route, "/v1/session/game-renew");
+            let request = serde_json::from_slice::<serde_json::Value>(body).unwrap();
+            match request["access_token"].as_str().unwrap() {
+                "game" => (200, serde_json::json!({
+                    "access_token": "rotated", "client_token": "client", "expires_at_unix_ms": i64::MAX
+                }).to_string().into_bytes()),
+                "rotated" => (204, vec![]),
+                _ => panic!("unexpected game credential"),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logins.json");
+        let open = || AuthManager::new(Vault::File(Arc::new(SecretFile::new(path.clone()))));
+        let mut state = test_state(&dir, &url);
+        state.auth = open();
+        let state = Arc::new(state);
+        state
+            .auth
+            .store_game("main", "id", "game", "client")
+            .await
+            .unwrap();
+        state
+            .auth
+            .store_refresh("main", "id", "launcher")
+            .await
+            .unwrap();
+        let generation = signed_in(&state, i64::MAX);
+        commands::spawn_token_keeper(state.clone(), generation);
+        tokio::task::yield_now().await;
+        fs::rename(&path, path.with_extension("saved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(commands::game_for_launch(&state).await.unwrap_err().retry);
+        assert_eq!(state.auth.game_session().unwrap().access_token, "rotated");
+        assert_eq!(
+            state.auth.load_game("main", "id").await.unwrap().0,
+            "rotated"
+        );
+        assert!(state.auth.load_game("other", "id").await.is_none());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(path.with_extension("saved"), &path).unwrap();
+        let reopened = open();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while reopened.load_game("main", "id").await.unwrap().0 != "rotated" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.load_refresh("main", "id").await.unwrap(),
+            "launcher"
+        );
+        assert_eq!(
+            commands::game_for_launch(&state)
+                .await
+                .ok()
+                .unwrap()
+                .access_token,
+            "rotated"
+        );
+    }
+
     #[tokio::test]
     async fn game_pair_rotates_only_on_expiry_and_reuses_the_retry_id_after_an_outage() {
         use std::sync::Mutex;
@@ -803,7 +871,7 @@ mod tests {
         // A fresh vault sees only disk state. The keeper must retry without a network call.
         let reopened = AuthManager::new(Vault::File(Arc::new(SecretFile::new(path))));
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            while state.auth.needs_refresh_save() {
+            while state.auth.needs_secret_save() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
@@ -879,7 +947,7 @@ mod tests {
             failure.message
         );
         assert!(!state.auth.status().signed_in);
-        assert!(!state.auth.needs_refresh_save());
+        assert!(!state.auth.needs_secret_save());
     }
 
     #[cfg(not(feature = "demo"))]

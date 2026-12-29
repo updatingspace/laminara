@@ -266,8 +266,9 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
             } else {
                 retry_pause
             };
+            let save_requested = state.auth.save_requested.notified();
             // Storage retries do not rotate a valid token or count as player activity.
-            if state.auth.needs_refresh_save() && retry_pause.is_zero() {
+            if state.auth.needs_secret_save() && retry_pause.is_zero() {
                 save_attempts = save_attempts.saturating_add(1);
                 delay = delay.min(laminara_core::backoff::pause(
                     save_attempts,
@@ -277,14 +278,17 @@ pub(crate) fn spawn_token_keeper(state: Arc<AppState>, generation: u64) {
             } else {
                 save_attempts = 0;
             }
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = save_requested => continue,
+            }
 
             let _operation = state.auth.operation.lock().await;
             if state.auth.generation() != generation {
                 return;
             }
-            if state.auth.needs_refresh_save() {
-                state.auth.retry_refresh_save().await;
+            if state.auth.needs_secret_save() {
+                state.auth.retry_secret_save().await;
             }
             match renew_if_stale(&state).await {
                 Ok(()) => {
@@ -380,14 +384,9 @@ pub async fn adopt_session(
     let game = issued.game_session();
     state
         .auth
-        .store_refresh(&endpoint_id, &uuid, &issued.launcher.refresh)
+        .store_login(&endpoint_id, &issued.launcher.refresh, &game)
         .await
-        .map_err(|error| not_saved("refresh token", error))?;
-    state
-        .auth
-        .store_game(&endpoint_id, &uuid, &game.access_token, &game.client_token)
-        .await
-        .map_err(|error| not_saved("game session", error))?;
+        .map_err(|error| not_saved("login", error))?;
     state
         .core
         .remember_account(laminara_core::config::SelectedAccount {
@@ -887,6 +886,12 @@ pub(crate) async fn game_for_launch(
         .access()
         .filter(|token| !token.is_empty())
         .ok_or(SIGN_IN_AGAIN)?;
+    if state.auth.needs_game_save() {
+        state.auth.retry_secret_save().await;
+        if state.auth.needs_game_save() {
+            return Err(Failure::retryable("Не удалось сохранить вход на устройстве. Повтори запуск.".into()));
+        }
+    }
     let operation = state.auth.game_renewal_id(Instant::now());
     let mut result = identity.renew_game(&access, &game, &operation).await;
     if matches!(result, Err(IdentityError::Unavailable(_))) {
@@ -898,14 +903,14 @@ pub(crate) async fn game_for_launch(
         Ok(Some(token)) => {
             let (endpoint, _, _) = state.auth.identity().ok_or(SIGN_IN_AGAIN)?;
             game.access_token = token;
-            state.auth.store_game(&endpoint, &game.uuid, &game.access_token, &game.client_token)
+            state.auth.keep_rotated_game(&endpoint, &game)
                 .await
                 .map_err(|error| {
                     tracing::warn!(%error, "не удалось сохранить обновлённый игровой вход");
                     Failure::retryable("Не удалось сохранить вход на устройстве. Повтори запуск.".into())
                 })?;
         }
-        Ok(None) => {}
+        Ok(None) => state.auth.finish_game_renewal(&game),
         Err(IdentityError::LoginRequired) => return Err(SIGN_IN_AGAIN.into()),
         Err(IdentityError::AccessChanged) => return Err(
             "Игровой вход больше не действует. Выйди из UpdSpace ID на этом устройстве и войди снова.".into()
@@ -914,7 +919,6 @@ pub(crate) async fn game_for_launch(
             return Err(Failure::retryable("Не удалось проверить игровой вход. Повтори запуск.".into()));
         }
     }
-    state.auth.finish_game_renewal(&game);
     Ok(game)
 }
 

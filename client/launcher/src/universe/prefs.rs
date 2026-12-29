@@ -31,20 +31,53 @@ struct Saved {
 pub struct Prefs {
     file: PathBuf,
     saved: Saved,
+    retry_read: bool,
 }
 
 impl Prefs {
     pub fn open(data_dir: &Path) -> Self {
         let file = data_dir.join(FILE);
-        let saved = match std::fs::read(&file) {
-            Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|error| {
-                tracing::warn!(%error, "настройки проектов не прочитались, беру исходные");
-                let _ = std::fs::rename(&file, file.with_extension("json.broken"));
-                Saved::default()
-            }),
-            Err(_) => Saved::default(),
+        match Self::read(&file) {
+            Ok(saved) => Prefs {
+                file,
+                saved,
+                retry_read: false,
+            },
+            Err(error) => {
+                tracing::warn!(%error, "настройки временно недоступны, повторю чтение перед записью");
+                Prefs {
+                    file,
+                    saved: Saved::default(),
+                    retry_read: true,
+                }
+            }
+        }
+    }
+
+    fn read(file: &Path) -> std::io::Result<Saved> {
+        let text = match std::fs::read(file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Saved::default());
+            }
+            Err(error) => return Err(error),
         };
-        Prefs { file, saved }
+        match serde_json::from_slice(&text) {
+            Ok(saved) => Ok(saved),
+            Err(error) => {
+                tracing::warn!(%error, "файл настроек повреждён, сохраняю его отдельно");
+                std::fs::rename(file, file.with_extension("json.broken"))?;
+                Ok(Saved::default())
+            }
+        }
+    }
+
+    fn reload_if_needed(&mut self) -> std::io::Result<()> {
+        if self.retry_read {
+            self.saved = Self::read(&self.file)?;
+            self.retry_read = false;
+        }
+        Ok(())
     }
 
     pub fn project(&self, id: &str) -> ProjectPrefs {
@@ -56,6 +89,7 @@ impl Prefs {
     }
 
     pub fn save_project(&mut self, id: &str, prefs: ProjectPrefs) -> std::io::Result<()> {
+        self.reload_if_needed()?;
         let mut next = self.saved.clone();
         next.projects.insert(id.into(), prefs);
         self.commit(next)
@@ -66,6 +100,7 @@ impl Prefs {
     }
 
     pub fn select(&mut self, account: &str, project: &str) -> std::io::Result<()> {
+        self.reload_if_needed()?;
         if self.selected(account) == Some(project) {
             return Ok(());
         }
@@ -84,12 +119,7 @@ impl Prefs {
 
 /// Replaces a file in one step so a crash leaves the previous version.
 pub fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let draft = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&draft, bytes)?;
-    std::fs::rename(&draft, file)
+    laminara_core::privatefile::write(file, bytes)
 }
 
 #[cfg(test)]
@@ -116,6 +146,35 @@ mod tests {
         assert_eq!(again.project("vanilla"), ProjectPrefs::default());
         assert_eq!(again.selected("rowan"), Some("vanilla"));
         assert_eq!(again.selected("lumi"), None);
+    }
+
+    #[test]
+    fn a_temporary_read_error_does_not_reset_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let backup = dir.path().join("unavailable");
+        let mut prefs = Prefs::open(dir.path());
+        prefs.select("first", "aef").unwrap();
+        prefs
+            .save_project(
+                "aef",
+                ProjectPrefs {
+                    memory_gib: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut retry = Prefs::open(dir.path());
+        assert!(retry.select("second", "vanilla").is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        retry.select("second", "vanilla").unwrap();
+        let again = Prefs::open(dir.path());
+        assert_eq!(again.selected("first"), Some("aef"));
+        assert_eq!(again.selected("second"), Some("vanilla"));
+        assert_eq!(again.project("aef").memory_gib, Some(5));
     }
 
     #[test]
