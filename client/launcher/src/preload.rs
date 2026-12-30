@@ -404,6 +404,9 @@ fn hand_over(data_dir: &Path, package: &Package, stop: &Stop) -> Result<(), Trou
                 diagnostics::result(data_dir, &package.version, Step::Launch, ResultCode::Ok);
                 return Ok(());
             }
+            // Older children create the file before writing the version.
+            // A prefix can wait for completion but can never confirm the swap.
+            Ok(bytes) if package.version.as_bytes().starts_with(&bytes) => {}
             Ok(_) => break "the application reported a different version".into(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => break error.to_string(),
@@ -584,7 +587,11 @@ exec /bin/sleep 2"#,
             std::fs::read(root.path().join("launcher")).unwrap(),
             b"working"
         );
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        diagnostics::assert_launch(root.path(), &package.version, ResultCode::StartupError);
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            1 + usize::from(diagnostics::enabled())
+        );
     }
 
     #[cfg(unix)]
@@ -596,6 +603,7 @@ exec /bin/sleep 2"#,
         stop.wanted.store(true, Ordering::SeqCst);
         let result = hand_over(root.path(), &package, &stop);
         assert_eq!(result, Err(Trouble::Closed));
+        assert!(!root.path().join("launcher-diagnostics").exists());
         assert_eq!(
             std::fs::read(root.path().join("launcher")).unwrap(),
             b"working"
@@ -608,7 +616,12 @@ exec /bin/sleep 2"#,
         let root = tempfile::tempdir().unwrap();
         let package = installed_script(
             root.path(),
-            r#"printf '%s' "$LAMINARA_UPDATED_TO" > "${0%/*}/started-$UNIVERSE_HANDOFF"
+            r#"sign="${0%/*}/started-$UNIVERSE_HANDOFF"
+: > "$sign"
+/bin/sleep 0.12
+printf '2.' > "$sign"
+/bin/sleep 0.12
+printf '8.0' >> "$sign"
 exec /bin/sleep 1"#,
         );
         hand_over(root.path(), &package, &Stop::default()).unwrap();
@@ -616,7 +629,11 @@ exec /bin/sleep 1"#,
             std::fs::read(root.path().join("launcher.old")).unwrap(),
             b"working"
         );
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+        diagnostics::assert_launch(root.path(), &package.version, ResultCode::Ok);
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            2 + usize::from(diagnostics::enabled())
+        );
     }
 
     #[cfg(unix)]

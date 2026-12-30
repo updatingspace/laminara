@@ -177,6 +177,10 @@ async fn send(dir: PathBuf, endpoint: &str) {
 }
 
 fn schedule(dir: PathBuf) {
+    // Unit tests drive send() explicitly against a loopback listener.
+    if cfg!(test) {
+        return;
+    }
     crate::runtime::get().spawn(async move {
         // A replaced process may exit first. The next launch drains the same queue.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -204,6 +208,22 @@ pub fn started(data: &Path, outcome: Outcome) {
         schedule(data.join("launcher-diagnostics"));
     } else {
         result(data, crate::preload::VERSION, Stage::Launch, outcome);
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn assert_launch(data: &Path, release: &str, expected: Outcome) {
+    let dir = data.join("launcher-diagnostics");
+    if enabled() {
+        let events = queued(&dir).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0].1;
+        assert_eq!(event.version, release);
+        assert_eq!(event.channel, update::CHANNEL);
+        assert_eq!(event.stage, Stage::Launch);
+        assert_eq!(event.outcome, expected);
+    } else {
+        assert!(!dir.exists());
     }
 }
 
