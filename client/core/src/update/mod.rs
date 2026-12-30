@@ -146,7 +146,11 @@ pub fn judge(
 
 fn well_formed(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok())
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            part.parse::<u32>()
+                .is_ok_and(|number| number.to_string() == *part)
+        })
 }
 
 pub fn artifact_for<'a>(
@@ -624,7 +628,15 @@ mod tests {
             ),
             Err(UpdateTrouble::Managed { .. })
         ));
-        for broken in ["", "latest", "2.7", "2.7.x"] {
+        for broken in [
+            "",
+            "latest",
+            "2.7",
+            "2.7.x",
+            "+9.0.0",
+            "2.07.1",
+            "2.7.4294967296",
+        ] {
             assert_eq!(
                 ask(broken, mac(), bundle()).unwrap_err(),
                 UpdateTrouble::NotPublished,

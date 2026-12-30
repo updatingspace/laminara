@@ -21,6 +21,10 @@ use std::sync::Arc;
 slint::include_modules!();
 
 pub fn run() {
+    // Let the parent restore its backup before opening a mismatched client.
+    if preload::unexpected_replacement() {
+        std::process::exit(1);
+    }
     let name = setup::storage_name();
     let data_dir = setup::adopt_legacy(dirs::data_dir(), &name);
     setup::adopt_legacy(dirs::config_dir(), &name);

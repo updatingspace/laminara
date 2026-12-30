@@ -16,6 +16,7 @@ use crate::universe::album::{self, Album, Progress};
 
 pub const VERSION: &str = env!("UNIVERSE_RELEASE");
 const UPDATED_TO: &str = "LAMINARA_UPDATED_TO";
+const HANDOFF_CHANNEL: &str = "UNIVERSE_HANDOFF_CHANNEL";
 const HANDOFF: &str = "UNIVERSE_HANDOFF";
 /// How long the new version may take to show that it runs.
 const FIRST_SIGN: Duration = Duration::from_secs(30);
@@ -105,12 +106,18 @@ pub(crate) async fn run(
     state: &AppState,
     first: bool,
     stop: &Arc<Stop>,
-    report: impl Fn(Part, Stage) + Send + Sync,
+    report: impl Fn(Part, Stage) + Send + Sync + 'static,
 ) -> Result<Outcome, Trouble> {
+    let report = Arc::new(report);
     // Closed builds can only check for releases after sign-in, before play.
     if !crate::commands::DEMO && update::CHANNEL != "preview" {
         let expected = first.then(|| std::env::var(UPDATED_TO).ok()).flatten();
-        if application(state, expected, stop, &report).await? {
+        let progress = report.clone();
+        if application(state, expected, stop, move |part, stage| {
+            progress(part, stage)
+        })
+        .await?
+        {
             return Ok(Outcome::Replaced);
         }
     }
@@ -120,7 +127,7 @@ pub(crate) async fn run(
             updated: std::env::var(UPDATED_TO).as_deref() == Ok(VERSION),
         },
     );
-    match media(state, &report).await {
+    match media(state, report.as_ref()).await {
         Err(Trouble::Media(AlbumTrouble::Unreachable(_) | AlbumTrouble::Interrupted(_))) => {
             // Album::open can always use the images embedded in the binary.
             report(Part::Media, Stage::Done { updated: false });
@@ -191,7 +198,7 @@ async fn application(
     state: &AppState,
     expected: Option<String>,
     stop: &Arc<Stop>,
-    report: &(impl Fn(Part, Stage) + Send + Sync),
+    report: impl Fn(Part, Stage) + Send + Sync + 'static,
 ) -> Result<bool, Trouble> {
     for _ in 0..ROUNDS {
         report(Part::App, Stage::Checking);
@@ -230,10 +237,15 @@ async fn application(
             _ => continue,
         }
         let file = loaded?;
-        install(&package, file, stop, report).await?;
-        drop(lock);
-        report(Part::App, Stage::Restarting);
-        hand_over(state, &package, stop).await?;
+        install(
+            *package,
+            file,
+            stop.clone(),
+            state.data_dir.clone(),
+            lock,
+            report,
+        )
+        .await?;
         return Ok(true);
     }
     Err(UpdateTrouble::ServerFailed("the release changes all the time".into()).into())
@@ -242,7 +254,7 @@ async fn application(
 pub(crate) async fn before_play(
     state: &AppState,
     stop: &Arc<Stop>,
-    report: impl Fn(Stage) + Send + Sync,
+    report: impl Fn(Stage) + Send + Sync + 'static,
 ) -> Result<bool, Trouble> {
     if crate::commands::DEMO {
         return Ok(false);
@@ -261,14 +273,16 @@ pub(crate) async fn before_play(
     if running.is_some() {
         return Err(Trouble::Busy);
     }
-    application(state, expected, stop, &|_, stage| report(stage)).await
+    application(state, expected, stop, move |_, stage| report(stage)).await
 }
 
 async fn install(
-    package: &Package,
+    package: Package,
     file: PathBuf,
-    stop: &Arc<Stop>,
-    report: &(impl Fn(Part, Stage) + Send + Sync),
+    stop: Arc<Stop>,
+    data_dir: PathBuf,
+    lock: Lock,
+    report: impl Fn(Part, Stage) + Send + Sync + 'static,
 ) -> Result<(), Trouble> {
     let staging = update::staging_dir(package.target()?);
     let (artifact, room) = (package.artifact.clone(), staging.clone());
@@ -285,18 +299,22 @@ async fn install(
             version: package.version.clone(),
         },
     );
-    let (layout, stop) = (package.layout.clone(), stop.clone());
     blocking(move || {
+        // Closing the window must wait for either a confirmed handoff or a
+        // restored executable. Do not leave an async cancellation point here.
         let _whole = stop.hold();
         if stop.requested() {
             return Err(Trouble::Closed);
         }
-        swap::apply(&layout, &staged)
-            .map_err(|error| UpdateTrouble::Install(error.to_string()).into())
+        swap::apply(&package.layout, &staged)
+            .map_err(|error| UpdateTrouble::Install(error.to_string()))?;
+        let _ = std::fs::remove_dir_all(staging);
+        // The replacement needs its own update check before the main window.
+        drop(lock);
+        report(Part::App, Stage::Restarting);
+        hand_over(&data_dir, &package, &stop)
     })
-    .await?;
-    let _ = std::fs::remove_dir_all(staging);
-    Ok(())
+    .await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -309,14 +327,15 @@ async fn blocking<T: Send + 'static>(
 
 /// Starts the new version and leaves only after it shows a sign of life.
 /// Otherwise the previous version returns to its place.
-async fn hand_over(state: &AppState, package: &Package, stop: &Stop) -> Result<(), Trouble> {
+fn hand_over(data_dir: &Path, package: &Package, stop: &Stop) -> Result<(), Trouble> {
     let program = update::relaunch_target(&package.layout);
     let name = sign_name();
-    let sign = sign_file(&state.data_dir, &name);
+    let sign = sign_file(data_dir, &name);
     tracing::info!(version = %package.version, "запускаю новую версию");
     let started = laminara_core::process::command(&program)
         .env(UPDATED_TO, &package.version)
         .env(HANDOFF, &name)
+        .env(HANDOFF_CHANNEL, update::CHANNEL)
         .spawn();
     let mut child = match started {
         Ok(child) => child,
@@ -324,27 +343,37 @@ async fn hand_over(state: &AppState, package: &Package, stop: &Stop) -> Result<(
     };
     let since = Instant::now();
     let why = loop {
-        if sign.exists() {
-            let _ = std::fs::remove_file(&sign);
-            return Ok(());
-        }
         match child.try_wait() {
             Ok(Some(status)) => break format!("it ended with {status}"),
             Ok(None) => {}
             Err(error) => break error.to_string(),
         }
+        match std::fs::read(&sign) {
+            Ok(bytes) if bytes == package.version.as_bytes() => {
+                let _ = std::fs::remove_file(&sign);
+                return Ok(());
+            }
+            Ok(_) => break "the application reported a different version".into(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => break error.to_string(),
+        }
         if stop.requested() {
-            let _ = child.kill();
-            return Err(Trouble::Closed);
+            break "the launcher closed before startup confirmation".into();
         }
         if since.elapsed() > FIRST_SIGN {
             break "no sign of life".into();
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(50));
     };
     let _ = child.kill();
     let _ = child.wait();
-    Err(take_back(package, why))
+    let _ = std::fs::remove_file(&sign);
+    let failure = take_back(package, why);
+    Err(if stop.requested() {
+        Trouble::Closed
+    } else {
+        failure
+    })
 }
 
 fn take_back(package: &Package, why: String) -> Trouble {
@@ -372,6 +401,19 @@ fn sign_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!("started-{name}"))
 }
 
+// Older launchers send only the version. An ordinary launch has no handoff.
+fn expected_build(version: Option<&str>, channel: Option<&str>) -> bool {
+    version == Some(VERSION) && channel.is_none_or(|value| value == update::CHANNEL)
+}
+
+pub(crate) fn unexpected_replacement() -> bool {
+    std::env::var_os(HANDOFF).is_some()
+        && !expected_build(
+            std::env::var(UPDATED_TO).ok().as_deref(),
+            std::env::var(HANDOFF_CHANNEL).ok().as_deref(),
+        )
+}
+
 /// Tells the version that started this one that the window system works.
 pub(crate) fn announce(data_dir: &Path) {
     let Ok(name) = std::env::var(HANDOFF) else {
@@ -381,7 +423,10 @@ pub(crate) fn announce(data_dir: &Path) {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'-');
-    if plain && let Err(error) = std::fs::write(sign_file(data_dir, &name), VERSION) {
+    if plain
+        && let Err(error) =
+            laminara_core::privatefile::write(&sign_file(data_dir, &name), VERSION.as_bytes())
+    {
         tracing::warn!(%error, "прежняя версия не узнает о запуске новой");
     }
 }
@@ -446,6 +491,121 @@ impl Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_matches_the_version_and_channel_including_legacy_parents() {
+        assert!(expected_build(Some(VERSION), None));
+        assert!(expected_build(Some(VERSION), Some(update::CHANNEL)));
+        assert!(!expected_build(Some(VERSION), Some("other")));
+        assert!(!expected_build(Some("different"), None));
+        assert!(!expected_build(None, None));
+    }
+
+    #[cfg(unix)]
+    fn installed_script(dir: &Path, script: &str) -> Package {
+        let target = dir.join("launcher");
+        std::fs::write(&target, b"working").unwrap();
+        let layout = update::InstallLayout::Portable { target };
+        let staged = dir.join("next");
+        std::fs::write(&staged, format!("#!/bin/sh\n{script}\n")).unwrap();
+        swap::apply(&layout, &staged).unwrap();
+        Package {
+            version: "2.8.0".into(),
+            artifact: Default::default(),
+            layout,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_rejects_a_different_version_and_restores_the_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let package = installed_script(
+            root.path(),
+            r#"printf '2.7.9' > "${0%/*}/started-$UNIVERSE_HANDOFF"
+exec /bin/sleep 2"#,
+        );
+        let result = hand_over(root.path(), &package, &Stop::default());
+        assert!(matches!(result, Err(Trouble::NotStarted(_))));
+        assert_eq!(
+            std::fs::read(root.path().join("launcher")).unwrap(),
+            b"working"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_during_handoff_restores_the_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let package = installed_script(root.path(), "exec /bin/sleep 2");
+        let stop = Stop::default();
+        stop.wanted.store(true, Ordering::SeqCst);
+        let result = hand_over(root.path(), &package, &stop);
+        assert_eq!(result, Err(Trouble::Closed));
+        assert_eq!(
+            std::fs::read(root.path().join("launcher")).unwrap(),
+            b"working"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_requires_the_expected_version_and_a_running_window() {
+        let root = tempfile::tempdir().unwrap();
+        let package = installed_script(
+            root.path(),
+            r#"printf '%s' "$LAMINARA_UPDATED_TO" > "${0%/*}/started-$UNIVERSE_HANDOFF"
+exec /bin/sleep 1"#,
+        );
+        hand_over(root.path(), &package, &Stop::default()).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("launcher.old")).unwrap(),
+            b"working"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_the_update_future_cannot_leave_a_failed_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().to_path_buf();
+        let target = data.join("launcher");
+        std::fs::write(&target, b"working").unwrap();
+        let staging = update::staging_dir(&target);
+        std::fs::create_dir(&staging).unwrap();
+        let file = staging.join("download");
+        std::fs::write(&file, b"#!/bin/sh\nexec /bin/sleep 2\n").unwrap();
+        let package = Package {
+            version: "2.8.0".into(),
+            artifact: Default::default(),
+            layout: update::InstallLayout::Portable {
+                target: target.clone(),
+            },
+        };
+        let lock = Lock::take(&data).unwrap();
+        let stop = Arc::new(Stop::default());
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let signal = Mutex::new(Some(ready));
+        let work = tokio::spawn(install(
+            package,
+            file,
+            stop.clone(),
+            data,
+            lock,
+            move |_, stage| {
+                if matches!(stage, Stage::Restarting) {
+                    signal.lock().unwrap().take().unwrap().send(()).unwrap();
+                }
+            },
+        ));
+        wait.await.unwrap();
+        work.abort();
+        let _closed = stop.close();
+        assert_eq!(std::fs::read(target).unwrap(), b"working");
+        assert!(Lock::take(root.path()).is_ok());
+    }
 
     #[test]
     fn an_outage_only_allows_play_before_a_known_update() {
