@@ -3,6 +3,7 @@ mod auth;
 mod baked;
 mod commands;
 mod console;
+mod diagnostics;
 mod format;
 mod logging;
 pub mod media;
@@ -28,7 +29,7 @@ pub fn run() {
     let name = setup::storage_name();
     let data_dir = setup::adopt_legacy(dirs::data_dir(), &name);
     setup::adopt_legacy(dirs::config_dir(), &name);
-    let log_dir = data_dir.map(|dir| logging::log_dir(&dir));
+    let log_dir = data_dir.as_deref().map(logging::log_dir);
     let _log_guard = log_dir.as_ref().and_then(|dir| logging::init(dir));
     tracing::info!(
         version = preload::VERSION,
@@ -44,6 +45,9 @@ pub fn run() {
         Ok(state) => Arc::new(state),
         Err(error) => {
             tracing::error!("init failed: {error}");
+            if let Some(dir) = data_dir.as_deref() {
+                diagnostics::started(dir, diagnostics::Outcome::StartupError);
+            }
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Лаунчер не запустился")
@@ -56,6 +60,9 @@ pub fn run() {
 
     if let Err(error) = ui::loader::run(state) {
         tracing::error!(%error, "окно лаунчера не открылось");
+        if let Some(dir) = data_dir.as_deref() {
+            diagnostics::started(dir, diagnostics::Outcome::StartupError);
+        }
         std::process::exit(1);
     }
 }

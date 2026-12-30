@@ -11,6 +11,7 @@ use laminara_core::album::AlbumTrouble;
 use laminara_core::update::{self, Package, UpdateTrouble, Verdict, swap};
 
 use crate::auth::offload;
+use crate::diagnostics::{self, Outcome as ResultCode, Stage as Step};
 use crate::setup::AppState;
 use crate::universe::album::{self, Album, Progress};
 
@@ -228,6 +229,12 @@ async fn application(
             })
             .await;
         if let Err(error @ (UpdateTrouble::Interrupted(_) | UpdateTrouble::Storage(_))) = loaded {
+            diagnostics::result(
+                &state.data_dir,
+                &package.version,
+                Step::Update,
+                update_code(&error),
+            );
             return Err(error.into());
         }
         // The set may have changed on the server while it was on the way.
@@ -236,8 +243,11 @@ async fn application(
             Some(Verdict::Newer(now)) if now.matches(&package) => {}
             _ => continue,
         }
-        let file = loaded?;
-        install(
+        let version = package.version.clone();
+        let file = loaded.inspect_err(|error| {
+            diagnostics::result(&state.data_dir, &version, Step::Update, update_code(error));
+        })?;
+        let installed = install(
             *package,
             file,
             stop.clone(),
@@ -245,7 +255,17 @@ async fn application(
             lock,
             report,
         )
-        .await?;
+        .await;
+        let code = match &installed {
+            Ok(()) => Some(ResultCode::Ok),
+            Err(Trouble::Closed | Trouble::Busy) => None,
+            Err(Trouble::App(error)) => Some(update_code(error)),
+            Err(_) => Some(ResultCode::InstallError),
+        };
+        if let Some(code) = code {
+            diagnostics::result(&state.data_dir, &version, Step::Update, code);
+        }
+        installed?;
         return Ok(true);
     }
     Err(UpdateTrouble::ServerFailed("the release changes all the time".into()).into())
@@ -274,6 +294,19 @@ pub(crate) async fn before_play(
         return Err(Trouble::Busy);
     }
     application(state, expected, stop, move |_, stage| report(stage)).await
+}
+
+fn update_code(error: &UpdateTrouble) -> ResultCode {
+    match error {
+        UpdateTrouble::Interrupted(_)
+        | UpdateTrouble::Unreachable(_)
+        | UpdateTrouble::ServerFailed(_) => ResultCode::Network,
+        UpdateTrouble::Storage(_) => ResultCode::Storage,
+        UpdateTrouble::Damaged | UpdateTrouble::Untrusted | UpdateTrouble::WrongChannel(_) => {
+            ResultCode::Verification
+        }
+        _ => ResultCode::InstallError,
+    }
 }
 
 async fn install(
@@ -332,25 +365,43 @@ fn hand_over(data_dir: &Path, package: &Package, stop: &Stop) -> Result<(), Trou
     let name = sign_name();
     let sign = sign_file(data_dir, &name);
     tracing::info!(version = %package.version, "запускаю новую версию");
-    let started = laminara_core::process::command(&program)
+    let mut command = laminara_core::process::command(&program);
+    if diagnostics::enabled() {
+        command.env(diagnostics::OBSERVED, "1");
+    }
+    let started = command
         .env(UPDATED_TO, &package.version)
         .env(HANDOFF, &name)
         .env(HANDOFF_CHANNEL, update::CHANNEL)
         .spawn();
     let mut child = match started {
         Ok(child) => child,
-        Err(error) => return Err(take_back(package, error.to_string())),
+        Err(error) => {
+            let failure = take_back(package, error.to_string());
+            diagnostics::result(
+                data_dir,
+                &package.version,
+                Step::Launch,
+                ResultCode::StartupError,
+            );
+            return Err(failure);
+        }
     };
     let since = Instant::now();
+    let mut code = ResultCode::StartupError;
     let why = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break format!("it ended with {status}"),
+            Ok(Some(status)) => {
+                code = ResultCode::Crash;
+                break format!("it ended with {status}");
+            }
             Ok(None) => {}
             Err(error) => break error.to_string(),
         }
         match std::fs::read(&sign) {
             Ok(bytes) if bytes == package.version.as_bytes() => {
                 let _ = std::fs::remove_file(&sign);
+                diagnostics::result(data_dir, &package.version, Step::Launch, ResultCode::Ok);
                 return Ok(());
             }
             Ok(_) => break "the application reported a different version".into(),
@@ -361,6 +412,7 @@ fn hand_over(data_dir: &Path, package: &Package, stop: &Stop) -> Result<(), Trou
             break "the launcher closed before startup confirmation".into();
         }
         if since.elapsed() > FIRST_SIGN {
+            code = ResultCode::Timeout;
             break "no sign of life".into();
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -372,6 +424,7 @@ fn hand_over(data_dir: &Path, package: &Package, stop: &Stop) -> Result<(), Trou
     Err(if stop.requested() {
         Trouble::Closed
     } else {
+        diagnostics::result(data_dir, &package.version, Step::Launch, code);
         failure
     })
 }

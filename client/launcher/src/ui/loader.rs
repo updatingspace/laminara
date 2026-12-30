@@ -270,7 +270,14 @@ pub(crate) fn run(state: Arc<AppState>) -> Result<(), slint::PlatformError> {
     loader.paint();
     // Shows that the window system works, for the version that waits for it.
     let data_dir = loader.state.data_dir.clone();
-    let _ = slint::invoke_from_event_loop(move || preload::announce(&data_dir));
+    let _ = slint::invoke_from_event_loop(move || {
+        preload::announce(&data_dir);
+        if crate::diagnostics::enabled() {
+            crate::runtime::get().spawn_blocking(move || {
+                crate::diagnostics::started(&data_dir, crate::diagnostics::Outcome::Ok);
+            });
+        }
+    });
     loader.start();
     let result = slint::run_event_loop_until_quit();
     let stop = loader.stop.clone();
