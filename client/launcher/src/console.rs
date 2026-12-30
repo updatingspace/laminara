@@ -31,6 +31,7 @@ pub fn watch(state: Arc<AppState>, build: &str, mut child: Child) -> RunningGame
     let build = build.to_string();
     crate::ui::game_started(session, build.clone());
 
+    let process_id = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let cancelled = token.clone();
@@ -74,6 +75,9 @@ pub fn watch(state: Arc<AppState>, build: &str, mut child: Child) -> RunningGame
                 (child.wait().await.ok(), true)
             }
         };
+        if let (Some(id), Some(_)) = (process_id, &status) {
+            state.core.game_exited(id).await;
+        }
         let drained =
             tokio::time::timeout(DRAIN_GRACE, futures::future::join_all(pumps.iter_mut())).await;
         if drained.is_err() {

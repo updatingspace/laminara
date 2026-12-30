@@ -24,6 +24,19 @@ struct Before {
     control: Option<String>,
 }
 
+/// The isolated player directory is never a source of executable files.
+pub fn prepare_isolated(game_dir: &Path, profile: &Path, selected: bool) -> io::Result<bool> {
+    if selected {
+        if fml_version(profile).as_deref() != Some(KNOWN[0].1) {
+            return Err(io::Error::other("incompatible FML provider"));
+        }
+        switch_on(game_dir)?;
+    } else {
+        switch_off(game_dir)?;
+    }
+    Ok(selected)
+}
+
 /// Leaves the game with either a matching jar and its provider or with neither.
 /// Runs after the files are verified. Returns whether the jar will draw.
 pub fn prepare(game_dir: &Path) -> io::Result<bool> {
@@ -243,6 +256,17 @@ mod tests {
 
     fn toml(game: &Path) -> String {
         fs::read_to_string(config(game)).unwrap()
+    }
+
+    #[test]
+    fn isolated_start_never_removes_or_loads_a_dusk_jar_from_the_public_folder() {
+        let game = game("4.0.45", Some("earlyWindowControl=true\n"));
+        let stray = game.path().join("mods/universe-dusk-personal.jar");
+        fs::write(&stray, b"personal").unwrap();
+        assert!(!prepare_isolated(game.path(), game.path(), false).unwrap());
+        assert_eq!(fs::read(&stray).unwrap(), b"personal");
+        assert!(game.path().join(JAR).exists());
+        assert!(!toml(game.path()).contains(OURS));
     }
 
     #[test]

@@ -948,7 +948,7 @@ pub async fn launch(
 
     let broken = state
         .core
-        .verify_installed(&profile)
+        .verify_before_launch(&profile)
         .await
         .map_err(|e| player_error(&format!("integrity check failed for {profile}"), e))?;
     if !broken.is_empty() {
@@ -980,11 +980,21 @@ pub async fn launch(
         }
     }
     let game_dir = state.core.game_dir(&profile);
+    let profile_dir = state.core.profile_dir(&profile);
+    let isolated = laminara_core::sync::approved::is_aef(&profile_dir);
+    let selected = state
+        .core
+        .selected_mod(&profile, "mods/universe-dusk-0.1.0.jar");
     let early = crate::auth::offload(move || {
-        let drawn = crate::universe::early::prepare(&game_dir).unwrap_or_else(|error| {
-            tracing::warn!(%error, "экран загрузки не настроился, игра покажет обычный");
-            false
-        });
+        let drawn = if isolated {
+            crate::universe::early::prepare_isolated(&game_dir, &profile_dir, selected)
+                .map_err(|error| format!("Не удалось настроить загрузку игры: {error}"))?
+        } else {
+            crate::universe::early::prepare(&game_dir).unwrap_or_else(|error| {
+                tracing::warn!(%error, "экран загрузки не настроился, игра покажет обычный");
+                false
+            })
+        };
         Ok(crate::universe::early::jvm_args(
             drawn,
             crate::universe::reduced::motion(),

@@ -1,3 +1,4 @@
+pub mod approved;
 mod checking;
 mod safety;
 #[cfg(test)]
@@ -907,9 +908,16 @@ fn prepare_sync(
     safety::create_root(state_dir)?;
     safety::create_root(cas_dir)?;
     let ledger_path = state_dir.join(LEDGER_FILE);
-    let previous = read_ledger(&ledger_path)?;
+    let mut previous = read_ledger(&ledger_path)?;
     for path in previous.keys() {
         validate_manifest_path(path)?;
+    }
+    let isolated = approved::is_aef(profile_dir);
+    if isolated {
+        approved::check_catalogue(manifest)?;
+        // Legacy entries describe a public mods folder. They confer no
+        // ownership over whatever the player may have put there since.
+        previous.retain(|path, _| !approved::is_mod(path));
     }
     mark_unfinished(state_dir)?;
 
@@ -950,14 +958,19 @@ fn prepare_sync(
         let policy = FilePolicy::try_from(file.policy).map_err(|_| {
             CoreError::Sync(format!("неподдерживаемая политика файла: {}", file.path))
         })?;
-        let dest = profile_dir.join(&file.path);
+        let installed = if isolated && approved::is_mod(&file.path) {
+            approved::catalogue_path(&file.path)
+        } else {
+            file.path.clone()
+        };
+        let dest = profile_dir.join(&installed);
         safety::check_parents(profile_dir, &dest, false)?;
         safety::regular_metadata(&dest)?;
-        current_paths.insert(file.path.clone());
+        current_paths.insert(installed.clone());
 
         checks.start(&file.path);
         let (action, released) = match policy {
-            FilePolicy::UserWritable => plan_user_writable(&dest, previous.get(&file.path)),
+            FilePolicy::UserWritable => plan_user_writable(&dest, previous.get(&installed)),
             _ => (
                 plan_immutable(
                     cas_dir,
@@ -966,7 +979,7 @@ fn prepare_sync(
                     &hex,
                     &dest,
                     file.executable,
-                    previous.get(&file.path),
+                    previous.get(&installed),
                     |bytes| checks.advance(bytes),
                 )?,
                 false,
@@ -977,7 +990,7 @@ fn prepare_sync(
             skipped += 1;
         }
         plan.push(PlanItem {
-            path: file.path.clone(),
+            path: installed,
             dest,
             policy,
             algo: hash.algo,
@@ -1240,6 +1253,9 @@ fn verify(profile_dir: &Path, state_dir: &Path, hash_contents: bool) -> Vec<Stri
     };
     let mut broken = Vec::new();
     for (path, entry) in &ledger {
+        if approved::is_aef(profile_dir) && approved::is_mod(path) {
+            continue;
+        }
         if entry.class == FilePolicy::UserWritable as i32 || entry.released {
             continue;
         }
@@ -1348,6 +1364,11 @@ pub fn discard_installed(
     let mut checked = Vec::with_capacity(paths.len());
     for path in paths {
         validate_manifest_path(path)?;
+        if approved::is_aef(profile_dir) && approved::is_mod(path) {
+            return Err(CoreError::Sync(
+                "Папка модов игрока не управляется лаунчером".into(),
+            ));
+        }
         let entry = ledger
             .get(path)
             .ok_or_else(|| CoreError::Sync(format!("файл не принадлежит лаунчеру: {path}")))?;

@@ -64,6 +64,7 @@ pub struct Core {
     machine_salt: Option<[u8; 32]>,
     machine_facts: tokio::sync::OnceCell<Arc<crate::machine::MachineFacts>>,
     synced: std::sync::Mutex<Option<(String, String)>>,
+    game_views: std::sync::Mutex<std::collections::HashMap<u32, sync::approved::GameView>>,
     manifests: std::sync::Mutex<std::collections::HashMap<String, Arc<VerifiedManifest>>>,
 }
 
@@ -104,6 +105,7 @@ impl Core {
             machine_salt,
             machine_facts: tokio::sync::OnceCell::new(),
             synced: std::sync::Mutex::new(None),
+            game_views: Default::default(),
             manifests: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -511,6 +513,30 @@ impl Core {
         offload(move || Ok(sync::verify_contents(&profile_dir, &state_dir))).await
     }
 
+    /// One final repair if a managed mod changed after the initial sync.
+    /// Use exactly the signed revision shown to the player. Server admission
+    /// will still reject it if a newer publication raced the download.
+    pub async fn verify_before_launch(&self, profile: &str) -> Result<Vec<String>, CoreError> {
+        let broken = self.verify_installed(profile).await?;
+        if broken.is_empty()
+            || !sync::approved::is_aef(&self.profile_dir(profile))
+            || !broken
+                .iter()
+                .all(|path| sync::approved::is_managed_mod(path))
+        {
+            return Ok(broken);
+        }
+        let manifest = self.cached_manifest(profile).ok_or(CoreError::Untrusted)?;
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(&manifest.canonical));
+        if self.synced_manifest(profile).as_ref() != Some(&digest) {
+            return Err(CoreError::Untrusted);
+        }
+        self.sync_profile(profile, &manifest, CancellationToken::new(), |_| {})
+            .await?;
+        self.verify_installed(profile).await
+    }
+
     pub async fn discard_broken(&self, profile: &str, deep: bool) -> Result<u64, CoreError> {
         let profile_dir = self.profile_dir(profile);
         let state_dir = self.state_dir(profile);
@@ -566,6 +592,15 @@ impl Core {
         Ok(outcome)
     }
 
+    pub fn selected_mod(&self, profile: &str, path: &str) -> bool {
+        let selection = self.build_settings(profile).feature_selection;
+        self.cached_manifest(profile).is_some_and(|manifest| {
+            sync::approved::selected(&manifest.manifest, &selection)
+                .iter()
+                .any(|file| file.path == path)
+        })
+    }
+
     pub async fn launch(
         &self,
         profile: &str,
@@ -583,7 +618,7 @@ impl Core {
             ));
         }
 
-        let launch_profile =
+        let mut launch_profile =
             LaunchProfile::load(&profile_dir.join(crate::launch::LAUNCH_PROFILE_NAME))?;
 
         let natives_dir = state_dir.join("natives").join(&launch_profile.platform_key);
@@ -601,10 +636,8 @@ impl Core {
             Some(manifest) => manifest,
             None => self.verified_manifest(profile).await?,
         };
-        let mut extras = crate::features::resolve_extras(
-            &manifest.manifest.features,
-            &self.build_settings(profile).feature_selection,
-        );
+        let selection = self.build_settings(profile).feature_selection;
+        let mut extras = crate::features::resolve_extras(&manifest.manifest.features, &selection);
         extras.adopt_build(&manifest.manifest);
         extras.jvm_args.extend(jvm_args);
         if let Some(target) = target {
@@ -612,11 +645,31 @@ impl Core {
         }
 
         let authlib_jar = authlib_from(&profile_dir, authlib_jar)?;
+        let view = if sync::approved::is_aef(&profile_dir) {
+            use sha2::{Digest, Sha256};
+            let digest = hex::encode(Sha256::digest(&manifest.canonical));
+            if self.synced_manifest(profile).as_ref() != Some(&digest) {
+                return Err(CoreError::Untrusted);
+            }
+            let root = profile_dir.clone();
+            let game = game_dir.clone();
+            let view = offload(move || {
+                sync::approved::GameView::prepare(&root, &game, &manifest.manifest, &selection)
+            })
+            .await?;
+            view.route_classpath(&mut launch_profile.classpath)?;
+            view.route_classpath(&mut extras.classpath)?;
+            view.route_classpath(&mut extras.classpath_first)?;
+            Some(view)
+        } else {
+            None
+        };
+        let game_dir = view.as_ref().map_or(&game_dir, |view| &view.root);
 
         let mut command = game_command(&LaunchInputs {
             profile: &launch_profile,
             profile_dir: &profile_dir,
-            game_dir: &game_dir,
+            game_dir,
             java_bin: &java_bin,
             natives_dir: &natives_dir,
             yggdrasil_root: &yggdrasil_root,
@@ -628,12 +681,38 @@ impl Core {
             client_version,
         })?;
 
+        if view.is_some() {
+            for name in [
+                "CLASSPATH",
+                "JDK_JAVA_OPTIONS",
+                "JAVA_TOOL_OPTIONS",
+                "_JAVA_OPTIONS",
+            ] {
+                command.env_remove(name);
+            }
+        }
         command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        command
+        let child = command
             .spawn()
-            .map_err(|e| CoreError::Launch(format!("spawn java: {e}")))
+            .map_err(|e| CoreError::Launch(format!("spawn java: {e}")))?;
+        if let Some(mut view) = view {
+            view.running();
+            if let Some(id) = child.id() {
+                self.game_views.lock().unwrap().insert(id, view);
+            }
+        }
+        Ok(child)
+    }
+
+    /// Call after wait() succeeds. If the launcher stops first we must leave
+    /// the running game's files in place, including the player's settings.
+    pub async fn game_exited(&self, id: u32) {
+        let view = self.game_views.lock().unwrap().remove(&id);
+        if let Some(view) = view {
+            let _ = tokio::task::spawn_blocking(move || view.finished()).await;
+        }
     }
 
     pub fn game_dir(&self, profile: &str) -> PathBuf {
@@ -886,6 +965,122 @@ mod tests {
             size: 0,
             algo: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn final_check_recovers_a_damaged_mod_from_the_configured_endpoint() {
+        use crate::proto::api::v1::GetManifestResponse;
+        use crate::proto::core::v1::{Hash, HashAlgo, Manifest, ManifestFile};
+        use ed25519_dalek::{Signer, SigningKey};
+        use prost::Message;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut core = test_core(tmp.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        core.pool = EndpointPool::new(
+            core.transport.clone(),
+            vec![EndpointConfig {
+                id: "test".into(),
+                base_url: url,
+            }],
+        );
+        let payload = b"official";
+        let hash = Hash {
+            algo: HashAlgo::Blake3 as i32,
+            value: blake3::hash(payload).as_bytes().to_vec(),
+        };
+        let key = crate::manifest::object_key(hash.algo, &hash.value).unwrap();
+        let canonical = Manifest {
+            modpack: "AEF".into(),
+            loader: "neoforge".into(),
+            files: vec![ManifestFile {
+                path: "mods/base.jar".into(),
+                object: Some(ObjectRef {
+                    hash: Some(hash),
+                    size: payload.len() as u64,
+                }),
+                policy: FilePolicy::Enforced as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let reply = GetManifestResponse {
+            signature: SigningKey::from_bytes(&[7; 32])
+                .sign(&canonical)
+                .to_bytes()
+                .to_vec(),
+            manifest: canonical,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let cached = core.cas_dir().join(&key);
+        let serve = tokio::spawn(async move {
+            for i in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(stream);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                if i == 0 {
+                    assert!(line.contains("/GetManifest "));
+                } else {
+                    assert!(line.starts_with(&format!("GET /objects/{key} ")));
+                }
+                let mut size = 0usize;
+                loop {
+                    line.clear();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length: ")
+                    {
+                        size = length.trim().parse().unwrap();
+                    }
+                }
+                socket.read_exact(&mut vec![0; size]).await.unwrap();
+                let bytes = if i == 0 {
+                    reply.as_slice()
+                } else if i >= 3 {
+                    b"damaged!"
+                } else {
+                    payload.as_slice()
+                };
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len());
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(bytes).await.unwrap();
+            }
+        });
+        let manifest = core.verified_manifest("AEF").await.unwrap();
+        core.sync_profile("AEF", &manifest, CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let profile = core.profile_dir("AEF");
+        let installed = profile.join(sync::approved::catalogue_path("mods/base.jar"));
+        let extra = profile.join("mods/other.jar");
+        std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        std::fs::write(&extra, b"personal").unwrap();
+        for file in [&installed, &cached] {
+            sync::set_mode(file, 0o644);
+            std::fs::write(file, b"damaged!").unwrap();
+            sync::set_mode(file, 0o444);
+        }
+        assert_eq!(core.verify_installed("AEF").await.unwrap().len(), 1);
+        assert!(core.verify_before_launch("AEF").await.unwrap().is_empty());
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
+        assert_eq!(std::fs::read(&extra).unwrap(), b"personal");
+
+        // A second repair gets two corrupt responses. Do not start the game.
+        for file in [&installed, &cached] {
+            sync::set_mode(file, 0o644);
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(core.verify_before_launch("AEF").await.is_err());
+        assert!(sync::install_unfinished(&core.state_dir("AEF")));
+        assert!(!installed.exists());
+        assert_eq!(std::fs::read(&extra).unwrap(), b"personal");
+        tokio::time::timeout(std::time::Duration::from_secs(3), serve).await.unwrap().unwrap();
     }
 
     #[tokio::test]
