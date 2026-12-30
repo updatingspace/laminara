@@ -184,8 +184,8 @@ component AccountMenu inherits Rectangle {
             height: 53px;
             border-radius: 13px;
             ring-gap: -3px;
-            label: Universe.people.length >= 3 ? "3 из 3 персонажей" : "Добавить персонажа";
-            enabled: !Store.busy && Universe.people.length < 3;
+            label: Universe.people.length >= 3 ? "Выбрать на сайте" : "Добавить персонажа";
+            enabled: !Store.busy;
             opacity: self.enabled ? 1 : 0.6;
             background: self.hover ? Paint.surface : transparent;
             clicked => {

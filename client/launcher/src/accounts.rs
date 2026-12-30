@@ -78,16 +78,29 @@ pub fn validate_login(
     saved: &[SelectedAccount],
     issued: &IssuedAccount,
     intent: LoginIntent,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let Some(id) = issued.owner_id.as_deref().filter(|id| valid_opaque_id(id)) else {
         return Err(
             "Не удалось подтвердить владельца персонажа. Обнови лаунчер или повтори вход позже."
                 .into(),
         );
     };
+    let roster = issued.active_uuids.as_deref();
+    if let Some(ids) = roster
+        && (ids.len() > MOST_ACCOUNTS as usize
+            || !ids.contains(&issued.uuid)
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(i, uuid)| uuid::Uuid::parse_str(uuid).is_err() || ids[..i].contains(uuid)))
+    {
+        return Err("Не удалось сверить список персонажей. Повтори вход.".into());
+    }
     if let Some(current) = active {
+        let removed =
+            owner(current) == Some(id) && roster.is_some_and(|ids| !ids.contains(&current.uuid));
         if owner(current).is_some_and(|current_id| current_id != id)
-            || (intent == LoginIntent::SignIn && current.uuid != issued.uuid)
+            || (intent == LoginIntent::SignIn && current.uuid != issued.uuid && !removed)
         {
             return Err(
                 "Подтверди текущий UpdSpace ID. Для смены учётной записи сначала выйди из неё."
@@ -98,12 +111,13 @@ pub fn validate_login(
     if intent == LoginIntent::AddAccount && active.and_then(owner) != Some(id) {
         return Err("Сначала подтверди вход в текущий UpdSpace ID.".into());
     }
-    let characters: Vec<_> = saved
+    let (characters, obsolete): (Vec<_>, Vec<_>) = saved
         .iter()
         .filter(|account| owner(account) == Some(id))
         .cloned()
-        .collect();
-    check_capacity(&policy(), &characters, &issued.uuid)
+        .partition(|account| roster.is_none_or(|ids| ids.contains(&account.uuid)));
+    check_capacity(&policy(), &characters, &issued.uuid)?;
+    Ok(obsolete.into_iter().map(|account| account.uuid).collect())
 }
 
 pub(crate) async fn require_idle(state: &AppState) -> Result<(), String> {
@@ -195,6 +209,7 @@ mod tests {
             uuid: "one".into(),
             nickname: "One".into(),
             owner_id: Some(A.into()),
+            active_uuids: None,
         };
         assert!(validate_login(Some(&legacy), &saved, &issued, LoginIntent::AddAccount).is_err());
         assert!(validate_login(Some(&legacy), &saved, &issued, LoginIntent::SignIn).is_ok());
@@ -210,6 +225,48 @@ mod tests {
         assert!(validate_login(Some(&saved[0]), &saved, &issued, LoginIntent::AddAccount).is_err());
         assert!(validate_login(None, &saved, &issued, LoginIntent::AddAccount).is_err());
         assert!(validate_login(None, &saved, &issued, LoginIntent::SignIn).is_ok());
+    }
+
+    #[test]
+    fn replacement_on_website_frees_a_local_slot_at_next_login() {
+        let mut saved = [1, 2, 3]
+            .map(|n| account(&format!("{n:032}"), Some(A)))
+            .to_vec();
+        saved.push(account("other", Some(B)));
+        saved.push(account("legacy", None));
+        let replacement = "00000000000000000000000000000004";
+        let mut issued: IssuedAccount = serde_json::from_value(serde_json::json!({
+            "uuid": replacement, "owner_id": A, "nickname": "Replacement",
+            "active_uuids": [saved[0].uuid, saved[1].uuid, replacement]
+        }))
+        .unwrap();
+        let validate = |active, issued: &IssuedAccount, intent| {
+            validate_login(Some(&saved[active]), &saved, issued, intent)
+        };
+        assert_eq!(
+            validate(0, &issued, LoginIntent::AddAccount).unwrap(),
+            [saved[2].uuid.clone()]
+        );
+        assert!(validate(0, &issued, LoginIntent::SignIn).is_err());
+        assert!(validate(2, &issued, LoginIntent::SignIn).is_ok());
+        assert!(validate(3, &issued, LoginIntent::SignIn).is_err());
+        assert!(validate(4, &issued, LoginIntent::SignIn).is_err());
+        for invalid in [
+            None,
+            Some(vec![]),
+            Some(vec![saved[1].uuid.clone()]),
+            Some(vec![replacement.into(), replacement.into()]),
+            Some(vec![replacement.into(), "invalid".into()]),
+            Some(vec![
+                replacement.into(),
+                saved[0].uuid.clone(),
+                saved[1].uuid.clone(),
+                saved[2].uuid.clone(),
+            ]),
+        ] {
+            issued.active_uuids = invalid;
+            assert!(validate(0, &issued, LoginIntent::AddAccount).is_err());
+        }
     }
 
     #[test]

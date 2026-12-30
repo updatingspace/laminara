@@ -74,6 +74,9 @@ pub struct IssuedAccount {
     pub nickname: String,
     #[serde(default)]
     pub owner_id: Option<String>,
+    /// Full, owner-scoped roster at browser approval. Older servers omit it.
+    #[serde(default)]
+    pub active_uuids: Option<Vec<String>>,
 }
 
 pub fn valid_opaque_id(value: &str) -> bool {

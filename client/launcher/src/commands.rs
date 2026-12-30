@@ -359,16 +359,18 @@ pub async fn adopt_session(
     {
         return Err("Текущий персонаж изменился. Повтори вход.".into());
     }
-    crate::accounts::validate_login(
-        selected.as_ref().filter(|_| active.is_some()),
-        &state.core.saved_accounts(),
-        &issued.account,
-        intent,
-    )?;
     let endpoint_id = state
         .core
         .current_endpoint_id()
         .ok_or("Адрес игрового сервиса не настроен")?;
+    let mut saved = state.core.saved_accounts();
+    saved.retain(|account| account.endpoint_id == endpoint_id);
+    let obsolete = crate::accounts::validate_login(
+        selected.as_ref().filter(|_| active.is_some()),
+        &saved,
+        &issued.account,
+        intent,
+    )?;
 
     let change = crate::auth::CredentialChange::new(&state.core);
     state
@@ -389,24 +391,37 @@ pub async fn adopt_session(
         .map_err(|error| not_saved("login", error))?;
     state
         .core
-        .remember_account(laminara_core::config::SelectedAccount {
-            owner_id: issued.account.owner_id.clone(),
-            endpoint_id: endpoint_id.clone(),
-            uuid: uuid.clone(),
-            name: name.clone(),
-        })
+        .remember_replacing(
+            laminara_core::config::SelectedAccount {
+                owner_id: issued.account.owner_id.clone(),
+                endpoint_id: endpoint_id.clone(),
+                uuid: uuid.clone(),
+                name: name.clone(),
+            },
+            &obsolete,
+        )
         .map_err(|error| player_error("remember account", error))?;
     let generation = state.auth.set_session(Session {
         account: laminara_core::Account {
             uuid,
             name,
-            endpoint_id,
+            endpoint_id: endpoint_id.clone(),
         },
         access: Zeroizing::new(issued.launcher.access),
         access_expires_unix_nanos: issued.launcher.expires_at_unix_ms.saturating_mul(1_000_000),
         game,
     });
     change.commit();
+    for stale in obsolete {
+        if state
+            .auth
+            .clear_account(&endpoint_id, &stale)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not clear a retired character's local credentials");
+        }
+    }
     *state.face.lock().await = None;
     console::lock(&state.game_log).begin("");
     if !DEMO {

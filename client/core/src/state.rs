@@ -322,10 +322,24 @@ impl Core {
         &self,
         account: crate::config::SelectedAccount,
     ) -> Result<(), CoreError> {
+        self.remember_replacing(account, &[])
+    }
+
+    /// Commit the new selection and discard obsolete entries in one config write.
+    pub fn remember_replacing(
+        &self,
+        account: crate::config::SelectedAccount,
+        obsolete: &[String],
+    ) -> Result<(), CoreError> {
         let mut next = ClientConfig::clone(&self.config.load());
         next.retain_selection();
-        next.saved_accounts
-            .retain(|saved| saved.uuid != account.uuid);
+        next.saved_accounts.retain(|saved| {
+            saved.uuid != account.uuid
+                && !(account.owner_id.is_some()
+                    && saved.owner_id == account.owner_id
+                    && saved.endpoint_id == account.endpoint_id
+                    && obsolete.contains(&saved.uuid))
+        });
         next.saved_accounts.push(account.clone());
         next.selected_account = Some(account);
         next.save(&self.paths.config_file())?;
@@ -1272,6 +1286,51 @@ mod tests {
         let saved = ClientConfig::load(&core.paths.config_file()).unwrap();
         assert!(saved.selected_account.is_none());
         assert_eq!(saved.accounts(), vec![account("alice")]);
+    }
+
+    #[test]
+    fn replacing_retired_characters_preserves_unrelated_logins_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = test_core(tmp.path());
+        core.set_endpoints(
+            ["main", "other"]
+                .map(|id| EndpointConfig {
+                    id: id.into(),
+                    base_url: format!("https://{id}.example"),
+                })
+                .to_vec(),
+        )
+        .unwrap();
+        let account =
+            |uuid: &str, endpoint: &str, owner: Option<&str>| crate::config::SelectedAccount {
+                owner_id: owner.map(str::to_owned),
+                endpoint_id: endpoint.into(),
+                uuid: uuid.into(),
+                name: uuid.into(),
+            };
+        let keep = [
+            account("legacy", "main", None),
+            account("foreign", "main", Some("two")),
+            account("elsewhere", "other", Some("one")),
+            account("active", "main", Some("one")),
+        ];
+        for saved in &keep {
+            core.remember_account(saved.clone()).unwrap();
+        }
+        core.remember_account(account("deleted", "main", Some("one")))
+            .unwrap();
+        let new = account("new", "main", Some("one"));
+        core.remember_replacing(
+            new.clone(),
+            &["legacy", "foreign", "elsewhere", "deleted"].map(String::from),
+        )
+        .unwrap();
+        let saved = ClientConfig::load(&core.paths.config_file()).unwrap();
+        assert_eq!(
+            saved.accounts(),
+            [vec![new.clone()], keep.to_vec()].concat()
+        );
+        assert_eq!(saved.selected_account, Some(new));
     }
 
     #[test]
