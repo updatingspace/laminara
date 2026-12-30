@@ -149,6 +149,7 @@ export global Universe {
     in property <int> shader;
     in property <bool> changed;
     in property <bool> first-choice;
+    in property <bool> choosing-for-play;
     in property <string> settings-status;
     in property <string> project-build;
     in property <string> engine;
@@ -163,6 +164,7 @@ export global Universe {
     callback open-packs();
     callback undo-settings();
     callback save-settings();
+    callback save-and-play();
     callback reload-settings();
     callback open-care();
 

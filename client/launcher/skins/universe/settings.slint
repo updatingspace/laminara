@@ -1,9 +1,9 @@
 import { Universe, Preset, Switchable, Store, Phase } from "@laminara/contract.slint";
 import { Paint, Frame, Words, Paragraph, Title, Glyph, Press, Plain, Primary, TextLink, Line, Panel, Shadow, Shield } from "base.slint";
 
-// The shader row must not push the buttons below the window.
+// Reserve room before shaders are toggled so the switches stay under the pointer.
 global Room {
-    out property <bool> tight: Frame.low || (Universe.shaders-on && Universe.graphics && Frame.height < 790px);
+    out property <bool> tight: Frame.low || (Universe.graphics && Frame.height < 790px);
 }
 
 component PresetCard inherits Press {
@@ -533,10 +533,10 @@ export component SettingsPage inherits Rectangle {
         }
     }
 
-    // The buttons follow the settings and stop above the footer.
+    // Keep Save in the same place when the shader picker appears.
     if Universe.settings-ready: VerticalLayout {
         x: (root.width - root.wide) / 2;
-        y: min(root.start + column.preferred-height, root.room);
+        y: Universe.graphics ? root.room : min(root.start + column.preferred-height, root.room);
         width: root.wide;
         height: root.bar;
         padding-top: Room.tight ? 6px : 12px;
@@ -577,11 +577,15 @@ export component SettingsPage inherits Rectangle {
                 }
             }
             Primary {
-                text: "Сохранить";
+                text: Universe.choosing-for-play ? "Сохранить и играть" : "Сохранить";
                 size: 14px;
-                enabled: (Universe.changed || Universe.first-choice) && Universe.ram-known;
+                enabled: (Universe.changed || Universe.first-choice) && Universe.ram-known && !Store.busy;
                 clicked => {
-                    Universe.save-settings();
+                    if (Universe.choosing-for-play) {
+                        Universe.save-and-play();
+                    } else {
+                        Universe.save-settings();
+                    }
                 }
             }
         }

@@ -186,6 +186,7 @@ enum Act {
     SignOut,
     Play,
     KeepPreset(String),
+    ChoosePreset(String),
     OpenSettings,
     StopGame,
     ChooseAccount(String, i32),
@@ -220,6 +221,7 @@ struct State {
     accounts_open: bool,
     settings: Settings,
     settings_ticket: u64,
+    choosing_for_play: bool,
     settings_status: String,
     player: Player,
     draft: Option<Draft>,
@@ -303,6 +305,7 @@ impl Universe {
                 accounts_open: false,
                 settings: Settings::Closed,
                 settings_ticket: 0,
+                choosing_for_play: false,
                 settings_status: String::new(),
                 player,
                 draft: None,
@@ -511,7 +514,8 @@ impl App {
             }
             app.render()
         });
-        on!(on_save_settings, |app| app.save_settings());
+        on!(on_save_settings, |app| app.save_settings(false));
+        on!(on_save_and_play, |app| app.save_settings(true));
         on!(on_reload_settings, |app| app
             .spawn(|app| async move { app.load_settings().await }));
 
@@ -739,6 +743,7 @@ impl App {
             state.stats = Stats::Waiting;
             state.stats_ticket += 1;
             state.settings = Settings::Closed;
+            state.choosing_for_play = false;
             state.settings_status.clear();
             state.page = page;
             state.returning = None;
@@ -942,7 +947,11 @@ impl App {
             Err(error) => {
                 tracing::warn!(%error, "запрос на вход не создан");
                 if current(self) {
-                    self.end_login("UpdSpace ID сейчас недоступен. Попробуй ещё раз.");
+                    self.end_login(if matches!(error, IdentityError::SlowDown) {
+                        service::SLOW_DOWN
+                    } else {
+                        "Не удалось начать вход. Проверь соединение и повтори попытку."
+                    });
                 }
                 return;
             }
@@ -970,9 +979,12 @@ impl App {
         }
 
         let deadline = Instant::now() + Duration::from_secs(session.expires_in);
-        let mut pause = Duration::from_secs(session.interval);
+        let mut interval = Duration::from_secs(session.interval);
+        let mut pause = interval;
+        let mut retrying = false;
         loop {
-            on_core(async move { tokio::time::sleep(pause).await }).await;
+            let wait = pause.min(deadline.saturating_duration_since(Instant::now()));
+            on_core(async move { tokio::time::sleep(wait).await }).await;
             if !current(self) {
                 return;
             }
@@ -993,7 +1005,14 @@ impl App {
                 return;
             }
             match reply {
-                Ok(DeviceResult::Pending) => {}
+                Ok(DeviceResult::Pending) => {
+                    if retrying {
+                        retrying = false;
+                        pause = interval;
+                        self.universe.state.borrow_mut().login_status = "Ждём подтверждения".into();
+                        self.render();
+                    }
+                }
                 Ok(DeviceResult::Denied) => {
                     self.end_login("Вход отклонён. Можно начать заново.");
                     return;
@@ -1011,7 +1030,17 @@ impl App {
                     return;
                 }
                 Err(IdentityError::SlowDown) => {
-                    pause = (pause + Duration::from_secs(5)).min(Duration::from_secs(30));
+                    interval = (interval + Duration::from_secs(5)).min(Duration::from_secs(30));
+                    pause = pause.max(interval);
+                }
+                Err(IdentityError::Unavailable(_)) => {
+                    // Retry only this request up to its original deadline. Never
+                    // create a replacement code behind the player's back.
+                    pause = (pause * 2).min(Duration::from_secs(30));
+                    retrying = true;
+                    self.universe.state.borrow_mut().login_status =
+                        "Нет ответа. Повторяем проверку…".into();
+                    self.render();
                 }
                 Err(IdentityError::Conflict) => {
                     self.end_login("Подтверди текущий UpdSpace ID в браузере. Для смены ID сначала выйди из лаунчера.");
@@ -1019,7 +1048,7 @@ impl App {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "состояние входа не получено");
-                    self.end_login("Нет связи с сервисом. Попробуй ещё раз.");
+                    self.end_login("Не удалось подтвердить вход. Запроси новый код.");
                     return;
                 }
             }
@@ -1128,6 +1157,7 @@ impl App {
                 return;
             }
             state.page = page;
+            state.choosing_for_play = false;
             state.draft = None;
             state.skin_ticket += 1;
             state.skin_busy = false;
@@ -1273,6 +1303,7 @@ impl App {
             state.stats = Stats::Waiting;
             state.stats_ticket += 1;
             state.settings = Settings::Closed;
+            state.choosing_for_play = false;
             state.settings_status.clear();
             state.page
         };
@@ -1380,7 +1411,7 @@ impl App {
                     "Сейчас выбран набор «{current}». Можно выбрать один из четырёх готовых наборов или собрать свой. Выбор сохранится на этом устройстве."
                 ),
                 vec![
-                    ("Выбрать набор".into(), Act::OpenSettings),
+                    ("Выбрать набор".into(), Act::ChoosePreset(project.id.clone())),
                     ("Оставить текущий".into(), Act::KeepPreset(project.id)),
                 ],
             );
@@ -1598,16 +1629,28 @@ impl App {
         }
     }
 
-    fn save_settings(self: &Rc<Self>) {
+    fn save_settings(self: &Rc<Self>, play: bool) {
         commands::record_activity(&self.state);
+        let epoch = self.model.borrow().epoch;
         let saved = {
             let mut state = self.universe.state.borrow_mut();
+            if state.page != Page::Settings
+                || self.model.borrow().busy
+                || (play && !state.choosing_for_play)
+            {
+                return;
+            }
             let State {
                 settings, prefs, ..
             } = &mut *state;
             let Settings::Ready(editor) = settings else {
                 return;
             };
+            if self.model.borrow().selected.as_ref() != Some(&editor.project)
+                || (play && (!editor.graphics || prefs.has_project(&editor.project)))
+            {
+                return;
+            }
             let next = editor.now.clone();
             let effects = editor.graphics && next.bits != editor.saved.bits;
             let result = (|| {
@@ -1628,20 +1671,43 @@ impl App {
             })();
             result.map(|()| {
                 editor.saved = next;
-                effects.then(|| editor.project.clone())
+                (editor.project.clone(), effects)
             })
         };
         let status = match saved {
-            Ok(project) => {
-                if let Some(project) = project {
+            Ok((project, effects)) => {
+                if effects {
                     self.mark_outdated(&project);
                 }
+                if play {
+                    self.open_page(Page::Home);
+                    self.resume_launch(project, epoch);
+                    return;
+                }
                 "Сохранено на этом устройстве".into()
+            }
+            Err(message) if play => {
+                self.ask("Не удалось сохранить выбор", &message, vec![]);
+                return;
             }
             Err(message) => message,
         };
         self.universe.state.borrow_mut().settings_status = status;
         self.render();
+    }
+
+    fn resume_launch(self: &Rc<Self>, project: String, epoch: u64) {
+        self.spawn(move |app| async move {
+            let current = {
+                let model = app.model.borrow();
+                model.epoch == epoch
+                    && model.selected.as_ref() == Some(&project)
+                    && app.universe.state.borrow().page == Page::Home
+            };
+            if current {
+                app.depart(false).await;
+            }
+        });
     }
 
     // ---- Files and diagnostics
@@ -2196,7 +2262,14 @@ impl App {
                         vec![],
                     );
                 } else {
-                    self.spawn(|app| async move { app.depart(false).await });
+                    self.resume_launch(project, self.model.borrow().epoch);
+                }
+            }
+            Some(Act::ChoosePreset(project)) => {
+                if self.model.borrow().selected.as_ref() == Some(&project) {
+                    self.open_page(Page::Settings);
+                    self.universe.state.borrow_mut().choosing_for_play = true;
+                    self.render();
                 }
             }
             Some(Act::OpenSettings) => self.open_page(Page::Settings),
@@ -2390,6 +2463,7 @@ impl App {
                 shown.set_settings_ready(false);
                 shown.set_changed(false);
                 shown.set_first_choice(false);
+                shown.set_choosing_for_play(false);
                 shown.set_custom("".into());
                 return;
             }
@@ -2509,8 +2583,9 @@ impl App {
         let first = editor.graphics && !state.prefs.has_project(&editor.project);
         shown.set_changed(changed);
         shown.set_first_choice(first);
+        shown.set_choosing_for_play(first && state.choosing_for_play);
         if first && state.settings_status.is_empty() {
-            shown.set_settings_status("Выбери набор для этого сервера и сохрани настройки".into());
+            shown.set_settings_status("Набор сохранится на этом устройстве".into());
         } else if changed && state.settings_status.is_empty() {
             shown.set_settings_status("Для следующего запуска".into());
         }

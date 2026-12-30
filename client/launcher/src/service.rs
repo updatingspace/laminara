@@ -52,13 +52,19 @@ impl Trouble {
     }
 }
 
-const ID_DOWN: &str = "UpdSpace ID сейчас не отвечает. Попробуй ещё раз.";
+const SERVICE_UNAVAILABLE: &str =
+    "Не удалось получить ответ от Universe. Проверь соединение и повтори попытку.";
+pub(crate) const SLOW_DOWN: &str = "Слишком много запросов. Подожди немного и повтори попытку.";
 
 fn trouble(context: &str, error: IdentityError) -> Trouble {
     tracing::warn!(%error, "{context}");
     match error {
         IdentityError::LoginRequired => Trouble::SignInAgain,
-        _ => Trouble::Unavailable(ID_DOWN.into()),
+        IdentityError::SlowDown => Trouble::Unavailable(SLOW_DOWN.into()),
+        IdentityError::AccessChanged => {
+            Trouble::Unavailable("Доступ изменился. Обнови список миров.".into())
+        }
+        _ => Trouble::Unavailable(SERVICE_UNAVAILABLE.into()),
     }
 }
 
@@ -66,7 +72,7 @@ const LOGIN_OVER: &str = "Сессия истекла. Подтверди вхо
 
 async fn pass(state: &AppState) -> Result<(IdentityClient, String), Trouble> {
     let Some(identity) = state.identity.clone() else {
-        return Err(Trouble::Unavailable(ID_DOWN.into()));
+        return Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()));
     };
     match commands::fresh_access(state).await {
         Ok(Some(access)) => Ok((identity, access)),
@@ -79,7 +85,7 @@ async fn pass(state: &AppState) -> Result<(IdentityClient, String), Trouble> {
                     "Не удалось прочитать сохранённый вход на этом устройстве. Повтори попытку."
                         .into(),
                 ),
-                _ => Trouble::Unavailable(ID_DOWN.into()),
+                _ => Trouble::Unavailable(SERVICE_UNAVAILABLE.into()),
             })
         }
     }
@@ -155,7 +161,7 @@ async fn portal_projects(
         let current = {
             let _operation = state.auth.operation.lock().await;
             if state.auth.generation() != generation {
-                return Err(Trouble::Unavailable(ID_DOWN.into()));
+                return Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()));
             }
             state.auth.access()
         };
@@ -199,7 +205,7 @@ fn demo_builds(projects: &[PortalProject]) -> Vec<BuildDto> {
 
 /// Repeats the access check for this start. No answer means no start.
 pub async fn authorize(state: &AppState, project: &str) -> Result<(), Failure> {
-    let identity = state.identity.as_ref().ok_or(ID_DOWN)?;
+    let identity = state.identity.as_ref().ok_or(SERVICE_UNAVAILABLE)?;
     let access = state.auth.access().ok_or(LOGIN_OVER)?;
     let result = if DEMO {
         identity.authorize_launch(&access, project).await
@@ -224,8 +230,12 @@ pub async fn authorize(state: &AppState, project: &str) -> Result<(), Failure> {
                 IdentityError::AccessChanged => {
                     Failure::from("Этот мир больше недоступен. Список миров обновлён.")
                 }
-                _ => Failure {
-                    message: ID_DOWN.into(),
+                other => Failure {
+                    message: if other == IdentityError::SlowDown {
+                        SLOW_DOWN.into()
+                    } else {
+                        SERVICE_UNAVAILABLE.into()
+                    },
                     retry: true,
                 },
             })
@@ -545,6 +555,23 @@ async fn stored_access(state: &AppState, uuid: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_login_challenge_asks_for_a_new_sign_in() {
+        let unavailable = IdentityError::Unavailable("503".into());
+        assert_eq!(
+            trouble("catalogue", unavailable).message(),
+            SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            trouble("catalogue", IdentityError::SlowDown).message(),
+            SLOW_DOWN
+        );
+        assert_eq!(
+            trouble("catalogue", IdentityError::LoginRequired),
+            Trouble::SignInAgain
+        );
+    }
 
     fn test_state(dir: &tempfile::TempDir, url: &str) -> AppState {
         use laminara_core::{Core, paths::LaminaraPaths};
@@ -1014,7 +1041,7 @@ mod tests {
         let during_grace = pass(&state).await.map(|(_, access)| access);
         state.auth.update_access("old".into(), 0);
         let expired = pass(&state).await.map(|(_, access)| access);
-        assert_eq!(expired, Err(Trouble::Unavailable(ID_DOWN.into())));
+        assert_eq!(expired, Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into())));
         assert_eq!(during_grace.as_deref(), Ok("old"));
         let (first, second) = tokio::join!(pass(&state), pass(&state));
         let (identity, access) = first.unwrap();
