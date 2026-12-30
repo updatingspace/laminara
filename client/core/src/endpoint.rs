@@ -174,11 +174,20 @@ impl EndpointPool {
     }
 
     pub async fn refresh(&self, refresh: String) -> Result<Tokens, CoreError> {
+        self.refresh_attempt(refresh, None).await
+    }
+
+    pub(crate) async fn refresh_attempt(
+        &self,
+        refresh: String,
+        attempt: Option<String>,
+    ) -> Result<Tokens, CoreError> {
         self.call(|transport, base_url| {
             let refresh = refresh.clone();
+            let attempt = attempt.clone();
             async move {
                 LauncherClient::new(&transport, &base_url)
-                    .refresh(refresh)
+                    .refresh_attempt(refresh, attempt.as_deref())
                     .await
             }
         })

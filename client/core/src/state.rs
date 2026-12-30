@@ -257,7 +257,11 @@ impl Core {
     }
 
     pub async fn refresh(&self, refresh: &str) -> Result<Tokens, CoreError> {
-        let tokens = self.pool.refresh(refresh.to_string()).await?;
+        let attempt = self.refresh_attempt(refresh)?;
+        let tokens = self
+            .pool
+            .refresh_attempt(refresh.to_string(), Some(attempt))
+            .await?;
         self.transport.set_access_token(Some(tokens.access.clone()));
         Ok(tokens)
     }
@@ -272,8 +276,27 @@ impl Core {
 
     /// Independent of the machine key, game client token and release telemetry.
     pub fn installation_id(&self) -> Result<String, CoreError> {
+        self.private_id("universe-installation-id")
+    }
+
+    // Only a retry of the same credential from the same local installation
+    // produces the same ID. The private key never leaves the config directory.
+    fn refresh_attempt(&self, refresh: &str) -> Result<String, CoreError> {
+        let local = self.private_id("universe-refresh-key").map_err(|error| {
+            match error {
+                CoreError::Config(_) => CoreError::Io("invalid local refresh key".into()),
+                other => other,
+            }
+        })?;
+        let key = blake3::derive_key("Updating Universe launcher refresh v1", local.as_bytes());
+        Ok(blake3::keyed_hash(&key, refresh.as_bytes())
+            .to_hex()
+            .to_string())
+    }
+
+    fn private_id(&self, filename: &str) -> Result<String, CoreError> {
         use std::io::{ErrorKind, Write};
-        let path = self.paths.config_dir.join("universe-installation-id");
+        let path = self.paths.config_dir.join(filename);
         let read = || -> Result<String, CoreError> {
             let id = std::fs::read_to_string(&path)?;
             if !crate::identity::valid_opaque_id(&id) {
@@ -1169,6 +1192,37 @@ mod tests {
         assert!(
             matches!(error, CoreError::Launch(message) if message.contains("установка сборки не завершена"))
         );
+    }
+
+    #[test]
+    fn invalid_refresh_key_is_a_storage_error_and_is_not_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let core = test_core(home.path());
+        let file = core.paths.config_dir.join("universe-refresh-key");
+        std::fs::write(&file, "partial").unwrap();
+        assert!(matches!(core.refresh_attempt("original"), Err(CoreError::Io(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial");
+    }
+
+    #[test]
+    fn refresh_attempt_is_local_and_changes_with_the_credential() {
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let core = test_core(first.path());
+        let value = core.refresh_attempt("original").unwrap();
+        assert_eq!(value.len(), 64);
+        assert!(value == test_core(first.path()).refresh_attempt("original").unwrap());
+        assert!(value != test_core(other.path()).refresh_attempt("original").unwrap());
+        assert!(value != core.refresh_attempt("next").unwrap());
+        assert!(
+            core.private_id("universe-refresh-key").unwrap() != core.installation_id().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = core.paths.config_dir.join("universe-refresh-key");
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

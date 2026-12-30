@@ -97,11 +97,32 @@ impl Transport {
         Req: Message,
         Resp: Message + Default,
     {
+        self.unary_with_attempt(base_url, method_path, request, None)
+            .await
+    }
+
+    pub(crate) async fn unary_with_attempt<Req, Resp>(
+        &self,
+        base_url: &str,
+        method_path: &str,
+        request: &Req,
+        attempt: Option<&str>,
+    ) -> Result<Resp, RpcError>
+    where
+        Req: Message,
+        Resp: Message + Default,
+    {
         let url = format!("{}/{}", base_url.trim_end_matches('/'), method_path);
         let body = request.encode_to_vec();
 
-        let response = self
-            .authorize(self.http.post(&url))
+        let mut call = self.authorize(self.http.post(&url));
+        if let Some(id) = attempt {
+            let mut value = reqwest::header::HeaderValue::from_str(id)
+                .map_err(|_| RpcError::PreSend("invalid refresh id".into()))?;
+            value.set_sensitive(true);
+            call = call.header("X-Universe-Refresh-ID", value);
+        }
+        let response = call
             .header("Content-Type", "application/proto")
             .header("Connect-Protocol-Version", "1")
             .body(body)

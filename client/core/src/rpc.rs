@@ -115,12 +115,21 @@ impl<'a> LauncherClient<'a> {
     }
 
     pub async fn refresh(&self, refresh: String) -> Result<Tokens, RpcError> {
+        self.refresh_attempt(refresh, None).await
+    }
+
+    pub(crate) async fn refresh_attempt(
+        &self,
+        refresh: String,
+        attempt: Option<&str>,
+    ) -> Result<Tokens, RpcError> {
         let response: RefreshResponse = self
             .transport
-            .unary(
+            .unary_with_attempt(
                 self.base_url,
                 &format!("{SERVICE}/Refresh"),
                 &RefreshRequest { refresh },
+                attempt,
             )
             .await?;
         response
