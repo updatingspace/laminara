@@ -32,7 +32,6 @@ use self::scene::{MODAL_FROST, replace_rows};
 
 const PLAYERS_EVERY: Duration = Duration::from_secs(30);
 const BUILDS_EVERY: Duration = Duration::from_secs(20);
-const CRASH_LOG_LINES: usize = 40;
 const RATE_WINDOW: f64 = 0.35;
 
 thread_local! {
@@ -229,6 +228,17 @@ struct Crash {
     build: String,
     loader: String,
     version: String,
+}
+
+impl Crash {
+    // The preview, copy and optional submission must share the same snapshot.
+    fn text(&self) -> String {
+        self.log
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 #[derive(Clone)]
@@ -1073,7 +1083,9 @@ impl App {
         if exit.code == 0 || exit.stopped {
             return;
         }
-        let tail = commands::game_log_tail(&self.state, CRASH_LOG_LINES);
+        let Some(tail) = commands::crash_preview(&self.state, exit.session) else {
+            return;
+        };
         if self.model.borrow().phase != Phase::Home || self.model.borrow().busy {
             return;
         }
@@ -1104,6 +1116,8 @@ impl App {
         {
             let mut model = self.model.borrow_mut();
             model.crash_open = false;
+            model.crash = None;
+            model.crash_error = None;
             model.crash_sent = None;
         }
         self.render();
@@ -1113,7 +1127,7 @@ impl App {
     async fn send_crash(self: &Rc<Self>) {
         let report = {
             let mut model = self.model.borrow_mut();
-            if model.crash_sending {
+            if !model.crash_open || model.crash_sending || model.crash_sent.is_some() {
                 return;
             }
             let Some(crash) = model.crash.as_ref() else {
@@ -1125,20 +1139,26 @@ impl App {
                 crash.loader.clone(),
                 crash.code,
                 crash.session,
+                crash.text(),
             );
             model.crash_sending = true;
             report
         };
         self.render();
         let state = self.state.clone();
-        let (build, version, loader, code, session) = report;
+        let (build, version, loader, code, session, preview) = report;
         let result = on_core(async move {
-            commands::report_crash(&state, build, version, loader, code, session).await
+            commands::report_crash(&state, build, version, loader, code, session, preview).await
         })
         .await;
         {
             let mut model = self.model.borrow_mut();
             model.crash_sending = false;
+            if model.crash.as_ref().map(|crash| crash.session) != Some(session) {
+                drop(model);
+                self.render();
+                return;
+            }
             match result {
                 Ok(message) => {
                     model.crash_sent = Some(message);
@@ -1165,14 +1185,7 @@ impl App {
     }
 
     fn copy_crash(&self) {
-        let text = self.model.borrow().crash.as_ref().map(|crash| {
-            crash
-                .log
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+        let text = self.model.borrow().crash.as_ref().map(Crash::text);
         if let Some(text) = text {
             self.copy_text(text);
         }
@@ -1213,6 +1226,9 @@ impl App {
                     })
                     .collect(),
             );
+        } else {
+            replace_rows(&self.lists.crash_log, Vec::new());
+            store.set_crash_code("".into());
         }
         store.set_crash_sending(model.crash_sending);
         store.set_crash_sent(model.crash_sent.clone().unwrap_or_default().into());

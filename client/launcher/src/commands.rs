@@ -889,7 +889,9 @@ pub(crate) async fn game_for_launch(
     if state.auth.needs_game_save() {
         state.auth.retry_secret_save().await;
         if state.auth.needs_game_save() {
-            return Err(Failure::retryable("Не удалось сохранить вход на устройстве. Повтори запуск.".into()));
+            return Err(Failure::retryable(
+                "Не удалось сохранить вход на устройстве. Повтори запуск.".into(),
+            ));
         }
     }
     let operation = state.auth.game_renewal_id(Instant::now());
@@ -1032,8 +1034,54 @@ pub async fn launch(
     Ok(session)
 }
 
-pub fn game_log_tail(state: &AppState, lines: usize) -> Vec<GameLine> {
-    console::lock(&state.game_log).tail(lines)
+pub fn crash_preview(state: &AppState, session: u64) -> Option<Vec<GameLine>> {
+    let log = console::lock(&state.game_log);
+    (log.session() == session).then(|| preview_lines(&log))
+}
+
+fn preview_lines(log: &laminara_core::gamelog::GameLog) -> Vec<GameLine> {
+    // Keep the full console local. Omit whole lines instead of guessing where a
+    // possibly quoted value ends. The user can review the rest before copying.
+    let mut lines = log.tail(40);
+    for line in &mut lines {
+        let lower = line.text.to_ascii_lowercase();
+        let private = [
+            "[chat]",
+            "token",
+            "authorization",
+            "cookie",
+            "bearer ",
+            "password",
+            "secret",
+            "device_code",
+            "user_code",
+            "--username",
+            "--uuid",
+            "setting user:",
+            "session id",
+            "sessionid",
+            "https://",
+            "http://",
+            "/users/",
+            "/home/",
+            r"\users\",
+            "x-universe-admission",
+        ];
+        if private.iter().any(|needle| lower.contains(needle)) {
+            line.text = "[Строка с личными данными скрыта]".into();
+        }
+    }
+    let mut remaining = crate::setup::REPORT_LOG_BYTES;
+    let mut keep = 0;
+    for line in lines.iter().rev() {
+        let Some(left) = remaining.checked_sub(line.text.len() + 1) else {
+            break;
+        };
+        remaining = left;
+        keep += 1;
+    }
+    lines.drain(..lines.len() - keep);
+    lines
 }
 
 pub async fn send_launcher_log(state: &AppState) -> Result<String, String> {
@@ -1192,18 +1240,72 @@ pub async fn report_crash(
     loader: String,
     exit_code: i32,
     session: u64,
+    preview: String,
 ) -> Result<String, String> {
     let _operation = state.auth.operation.lock().await;
-    let log = {
-        let log = console::lock(&state.game_log);
-        if log.session() != session {
-            return Err("Журнал этой игры уже сменился новым запуском".into());
-        }
-        log.tail_text(crate::setup::REPORT_LOG_BYTES)
-    };
+    if console::lock(&state.game_log).session() != session {
+        return Err("Журнал этой игры уже сменился новым запуском".into());
+    }
     state
         .core
-        .report_crash(build, build_version, loader, exit_code, log)
+        .report_crash(build, build_version, loader, exit_code, preview)
         .await
         .map_err(|err| player_error("crash report", err))
+}
+
+#[cfg(test)]
+mod crash_preview_tests {
+    use super::*;
+    use laminara_core::gamelog::{GameLog, Stream};
+
+    #[test]
+    fn crash_preview_is_a_bounded_snapshot_without_hidden_history() {
+        let mut game = GameLog::default();
+        game.begin("AEF");
+        game.record(Stream::Out, "old line not shown".into());
+        for idx in 0..40 {
+            game.record(Stream::Err, format!("sample {idx}"))
+        }
+        let view = preview_lines(&game);
+        game.record(Stream::Out, "new line after review".into());
+        assert_eq!(view.len(), 40);
+        assert_eq!(view.first().unwrap().text, "sample 0");
+        assert_eq!(view.last().unwrap().text, "sample 39");
+        for _ in 0..40 {
+            game.record(Stream::Err, "ы".repeat(4096))
+        }
+        let bytes: usize = preview_lines(&game)
+            .iter()
+            .map(|line| line.text.len() + 1)
+            .sum();
+        assert!(bytes > 0 && bytes <= crate::setup::REPORT_LOG_BYTES);
+    }
+
+    #[test]
+    fn crash_preview_omits_sensitive_lines_and_preserves_local_log() {
+        let mut game = GameLog::default();
+        game.begin("AEF");
+        let examples = [
+            "--AcCeSsToKeN hidden",
+            "Cookie: hidden",
+            "AUTHORIZATION: Bearer hidden",
+            "[CHAT] hidden",
+            "https://example.invalid/?code=hidden",
+            "X-Universe-Admission: hidden",
+            r"C:\Users\hidden\mods",
+            "/Users/hidden/Library",
+            "/home/hidden/config",
+        ];
+        for line in examples {
+            game.record(Stream::Out, line.into())
+        }
+        game.record(
+            Stream::Err,
+            "java.lang.IllegalStateException at startup".into(),
+        );
+        let view = preview_lines(&game);
+        assert!(view.iter().all(|line| !line.text.contains("hidden")));
+        assert!(view.last().unwrap().text.contains("IllegalStateException"));
+        assert!(game.tail_text(2048).contains(examples[0]));
+    }
 }

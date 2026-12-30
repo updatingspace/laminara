@@ -865,6 +865,7 @@ component CrashLog inherits VerticalLayout {
 }
 
 export component CrashDialog inherits VerticalLayout {
+    in property <bool> allow-report: true;
     ModalHeader {
         title: "Игра завершилась с ошибкой";
         subtitle: "Код выхода " + Store.crash-code;
@@ -897,7 +898,9 @@ export component CrashDialog inherits VerticalLayout {
                     }
                 }
                 Para {
-                    text: "Последние строки журнала игры. Весь журнал с поиском по ошибкам — в консоли.";
+                    text: root.allow-report
+                        ? "Отчёт включает показанные строки, код ошибки, версии игры, лаунчера и ОС. Он связан с персонажем."
+                        : "Журнал остаётся на устройстве. Проверь текст перед тем, как поделиться им. Полный журнал доступен в консоли.";
                     leading: 20px;
                     color: Look.dim;
                     horizontal-stretch: 1;
@@ -949,7 +952,7 @@ export component CrashDialog inherits VerticalLayout {
                     Store.copy-crash();
                 }
             }
-            Button {
+            if root.allow-report: Button {
                 kind: ButtonKind.ghost;
                 small: true;
                 text: Store.crash-sending ? "Отправляю" : "Отправить разработчикам";
