@@ -332,6 +332,7 @@ impl World {
         });
         json!({
             "nickname": nickname(person),
+            "device_label": "19ce40",
             "skin_url": format!("{address}skins/{person}-{}.png", player.revision),
             "slim": player.slim,
             "linked_minecraft": link,

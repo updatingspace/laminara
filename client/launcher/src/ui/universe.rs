@@ -2240,9 +2240,11 @@ impl App {
             })
             .collect();
         if let Some(person) = people.first().filter(|person| person.current) {
+            shown.set_device_hint(state.player.device_hint.as_deref().unwrap_or_default().into());
             shown.set_nickname(person.name.clone());
             shown.set_face(person.face.clone());
         } else {
+            shown.set_device_hint("".into());
             shown.set_nickname("".into());
             shown.set_face(Image::default());
         }

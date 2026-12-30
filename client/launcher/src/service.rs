@@ -267,6 +267,7 @@ fn demo_features() -> FeatureModel {
 
 #[derive(Clone)]
 pub struct Player {
+    pub device_hint: Option<String>,
     pub skin: Skin,
     pub slim: bool,
     pub revision: u64,
@@ -279,6 +280,7 @@ pub struct Player {
 impl Player {
     pub fn unknown(alternate: bool) -> Self {
         Player {
+            device_hint: None,
             skin: skin::stand_in(alternate),
             slim: false,
             revision: 0,
@@ -306,6 +308,7 @@ pub async fn player(state: &AppState) -> Player {
     if let Ok((identity, access)) = pass(state).await {
         match identity.player(&access).await {
             Ok(found) => {
+                player.device_hint = found.device_hint().map(str::to_owned);
                 player.licensed = found
                     .licensed()
                     .map(|(link, slim)| (link.to_string(), slim));

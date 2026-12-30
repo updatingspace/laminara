@@ -171,6 +171,8 @@ pub struct LinkedMinecraft {
 pub struct PortalPlayer {
     pub nickname: String,
     #[serde(default)]
+    pub device_label: Option<String>,
+    #[serde(default)]
     pub skin_url: Option<String>,
     #[serde(default)]
     pub slim: bool,
@@ -181,6 +183,16 @@ pub struct PortalPlayer {
 }
 
 impl PortalPlayer {
+    /// Display only. The cabinet shows the same six characters for this installation.
+    pub fn device_hint(&self) -> Option<&str> {
+        self.device_label.as_deref().filter(|label| {
+            label.len() == 6
+                && label
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
     /// A licensed skin is offered only for a confirmed link with the same nickname.
     pub fn licensed(&self) -> Option<(&str, bool)> {
         let link = self.linked_minecraft.as_ref()?;
@@ -629,8 +641,27 @@ mod tests {
     }
 
     #[test]
+    fn device_hint_only_displays_the_public_suffix() {
+        let mut player: PortalPlayer = serde_json::from_str(r#"{"nickname":"Rowan"}"#).unwrap();
+        assert_eq!(player.device_hint(), None);
+        for invalid in [
+            "",
+            "abc",
+            "aa\nabc",
+            "abcdef0123456789abcdef0123456789",
+            "xyz123",
+        ] {
+            player.device_label = Some(invalid.into());
+            assert_eq!(player.device_hint(), None);
+        }
+        player.device_label = Some("01a3bc".into());
+        assert_eq!(player.device_hint(), Some("01a3bc"));
+    }
+
+    #[test]
     fn licence_needs_a_link_the_same_name_and_a_skin() {
         let mut player = PortalPlayer {
+            device_label: None,
             nickname: "Rowan".into(),
             skin_url: None,
             slim: false,

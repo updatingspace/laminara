@@ -216,7 +216,8 @@ component AccountMenu inherits Rectangle {
             height: 48px;
             border-radius: 13px;
             ring-gap: -3px;
-            label: "Персонажи на сайте";
+            property <string> device: Universe.device-hint == "" ? "" : "Устройство · " + Universe.device-hint;
+            label: "Персонажи на сайте" + (self.device == "" ? "" : ", " + self.device);
             enabled: !Store.busy;
             background: self.hover ? Paint.surface : transparent;
             clicked => { Universe.open-cabinet(); }
@@ -228,9 +229,17 @@ component AccountMenu inherits Rectangle {
             }
             Words {
                 x: 43px;
-                text: cabinet.label;
+                y: (parent.height - self.height) / 2 - (cabinet.device == "" ? 0px : 8px);
+                text: "Персонажи на сайте";
                 font-size: 15px;
                 color: cabinet.hover ? Paint.teal : #eee9f4;
+            }
+            if cabinet.device != "": Words {
+                x: 43px;
+                y: 25px;
+                text: cabinet.device;
+                font-size: 13px;
+                color: Paint.dim;
             }
         }
         leave := Press {
