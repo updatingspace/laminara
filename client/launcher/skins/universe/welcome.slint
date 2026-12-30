@@ -63,7 +63,7 @@ export component WelcomePage inherits Rectangle {
             }
             Lead {
                 width: self.font-size * 22.2;
-                text: "Войди с UpdSpace ID, чтобы открыть свои миры и профиль.";
+                text: "Войди с UpdSpace ID. В браузере создай персонажа или перенеси прежнего с AEF.";
             }
         }
         if Universe.login-step == LoginStep.intro && Universe.login-adding: VerticalLayout {
@@ -73,7 +73,7 @@ export component WelcomePage inherits Rectangle {
             }
             Lead {
                 width: self.font-size * 22.2;
-                text: Universe.login-renewing ? "Войди с тем же UpdSpace ID и выбери персонажа " + Universe.nickname + ". Настройки и миры сохранятся." : "Создай или выбери другого персонажа своего UpdSpace ID. Всего можно создать до трёх персонажей.";
+                text: Universe.login-renewing ? "Войди с тем же UpdSpace ID и выбери персонажа " + Universe.nickname + ". Настройки и миры сохранятся." : "Выбери персонажа этого UpdSpace ID, создай нового или перенеси прежнего с AEF. Всего доступно три места.";
             }
         }
         if Universe.login-step == LoginStep.intro: HorizontalLayout {
@@ -203,6 +203,20 @@ export component WelcomePage inherits Rectangle {
                 }
             }
         }
+    }
+
+    TextLink {
+        width: self.preferred-width;
+        x: root.width - Frame.margin - self.width;
+        background: self.hover ? #252332f5 : #111018bd;
+        border-radius: 22px;
+        tone-hover: Paint.ink;
+        y: root.height - self.height - (root.small ? 8px : 20px);
+        inset: 12px;
+        icon: @image-url("icons/external.svg");
+        size: 14px;
+        text: "Данные игрока";
+        clicked => { Universe.open-data-notice(); }
     }
 
     if Universe.note != "": Words {

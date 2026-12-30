@@ -464,6 +464,11 @@ impl App {
             );
         });
         on!(on_add_account, |app| app.add_account());
+        on!(on_open_cabinet, |app| {
+            app.close_accounts();
+            app.open_site("https://universe.updspace.com/account");
+        });
+        on!(on_open_data_notice, |app| app.open_site("https://universe.updspace.com/#data"));
 
         on!(on_begin_login, |app, qr| app
             .spawn(move |app| async move { app.begin_login(qr).await }));
@@ -1074,6 +1079,19 @@ impl App {
             }
         }
         self.end_account_operation();
+    }
+
+    fn open_site(self: &Rc<Self>, page: &'static str) {
+        #[cfg(feature = "demo")]
+        if super::script::running() {
+            println!("site {page}");
+            return;
+        }
+        self.spawn(move |app| async move {
+            if on_core(commands::open_external(page.into())).await.is_err() {
+                app.ask("Браузер не открылся", &format!("Открой {page} в браузере."), vec![]);
+            }
+        });
     }
 
     fn open_approval(self: &Rc<Self>) {
