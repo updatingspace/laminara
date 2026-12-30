@@ -192,19 +192,26 @@ fn decode_skin(bytes: &[u8]) -> Result<Skin, CoreError> {
     if width == 0 || width % SKIN_UNIT != 0 || (height != width && height != width / 2) {
         return Err(invalid(format!("размер {width}×{height} не похож на скин")));
     }
-    let samples = &buffer[..frame.buffer_size()];
+    buffer.truncate(frame.buffer_size());
     let pixels = match (frame.color_type, frame.bit_depth) {
-        (png::ColorType::Rgba, png::BitDepth::Eight) => samples.to_vec(),
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => samples
-            .chunks_exact(2)
-            .flat_map(|pair| [pair[0], pair[0], pair[0], pair[1]])
+        (png::ColorType::Rgba, png::BitDepth::Eight) => buffer,
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => buffer
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[gray, alpha]| [gray, gray, gray, alpha])
             .collect(),
-        (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
-            samples.chunks_exact(2).map(|pair| pair[0]).collect()
-        }
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => samples
-            .chunks_exact(4)
-            .flat_map(|quad| [quad[0], quad[0], quad[0], quad[2]])
+        (png::ColorType::Rgba, png::BitDepth::Sixteen) => buffer
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[high, _]| high)
+            .collect(),
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => buffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[gray, _, alpha, _]| [gray, gray, gray, alpha])
             .collect(),
         (color, depth) => return Err(invalid(format!("формат {color:?} {depth:?}"))),
     };
@@ -250,6 +257,30 @@ mod tests {
         writer.write_image_data(&rgba).unwrap();
         writer.finish().unwrap();
         out
+    }
+
+    #[test]
+    fn skin_channels_keep_their_order_and_high_bytes() {
+        use png::{
+            BitDepth::{Eight, Sixteen},
+            ColorType::{GrayscaleAlpha, Rgba},
+        };
+        for (color, depth, sample, expected) in [
+            (Rgba, Eight, &[1, 2, 3, 4][..], [1, 2, 3, 4]),
+            (GrayscaleAlpha, Eight, &[5, 6][..], [5, 5, 5, 6]),
+            (Rgba, Sixteen, &[1, 9, 2, 8, 3, 7, 4, 6][..], [1, 2, 3, 4]),
+            (GrayscaleAlpha, Sixteen, &[5, 9, 6, 8][..], [5, 5, 5, 6]),
+        ] {
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, 64, 32);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&sample.repeat(64 * 32)).unwrap();
+            writer.finish().unwrap();
+            let skin = decode_skin(&out).unwrap();
+            assert_eq!(skin.pixels, expected.repeat(64 * 32));
+        }
     }
 
     fn face_pixels(png_bytes: &[u8]) -> (u32, Vec<[u8; 4]>) {

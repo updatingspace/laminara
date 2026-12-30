@@ -23,7 +23,9 @@ use crate::backoff;
 use crate::error::{describe, CoreError};
 use crate::features::{self, FeatureSelection};
 use crate::manifest::{object_key, validate_manifest_path};
-use crate::proto::core::v1::{FilePolicy, Hash, HashAlgo, Manifest, ManifestFile};
+#[cfg(test)]
+use crate::proto::core::v1::Hash;
+use crate::proto::core::v1::{FilePolicy, HashAlgo, Manifest, ManifestFile};
 use crate::transport::Transport;
 
 const DEFAULT_PARALLEL: usize = 8;
@@ -112,10 +114,8 @@ pub fn install_unfinished(state_dir: &Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
         _ => return true,
     }
-    match std::fs::symlink_metadata(state_dir.join(UNFINISHED_FILE)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        _ => true,
-    }
+    !matches!(std::fs::symlink_metadata(state_dir.join(UNFINISHED_FILE)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn mark_unfinished(state_dir: &Path) -> Result<(), CoreError> {
@@ -420,8 +420,12 @@ async fn download(
     meter: &Meter<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
-    let cas_path = cas_dir.join(object_key(wanted.algo, &wanted.value)?);
+    let key = object_key(wanted.algo, &wanted.value)?;
+    let cas_path = cas_dir.join(&key);
     let partial = partial_path(&cas_path);
+    // Reuse the object address but authorize each attempt with current credentials.
+    let url = format!("{}/objects/{key}", base_url.trim_end_matches('/'));
+    let request = || transport.authorize(transport.client().get(&url));
     ensure_safe_parents(cas_dir, &cas_path)?;
     safety::regular_metadata(&cas_path)?;
     meter.started(&wanted.path);
@@ -431,8 +435,7 @@ async fn download(
     loop {
         attempt += 1;
         let outcome = fetch(
-            transport,
-            base_url,
+            request,
             wanted,
             &cas_path,
             &partial,
@@ -520,8 +523,7 @@ fn range_starts_at(response: &reqwest::Response, offset: u64) -> bool {
 }
 
 async fn fetch(
-    transport: &Transport,
-    base_url: &str,
+    request: impl FnOnce() -> reqwest::RequestBuilder,
     wanted: &Wanted,
     cas_path: &Path,
     partial: &Path,
@@ -585,12 +587,7 @@ async fn fetch(
         offset = 0;
     }
 
-    let url = format!(
-        "{}/objects/{}",
-        base_url.trim_end_matches('/'),
-        object_key(wanted.algo, &wanted.value).map_err(Attempt::Final)?
-    );
-    let mut request = transport.authorize(transport.client().get(&url));
+    let mut request = request();
     if offset > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
@@ -859,14 +856,9 @@ enum Action {
 }
 
 struct PlanItem {
-    path: String,
+    object: Wanted,
     dest: PathBuf,
     policy: FilePolicy,
-    algo: i32,
-    hex: String,
-    value: Vec<u8>,
-    size: u64,
-    executable: bool,
     action: Action,
     released: bool,
 }
@@ -968,20 +960,22 @@ fn prepare_sync(
         safety::regular_metadata(&dest)?;
         current_paths.insert(installed.clone());
 
+        let wanted = Wanted {
+            path: installed,
+            algo: hash.algo,
+            hex,
+            value: hash.value.clone(),
+            size: object.size,
+            executable: file.executable,
+        };
+        let prior = previous.get(&wanted.path);
         checks.start(&file.path);
         let (action, released) = match policy {
-            FilePolicy::UserWritable => plan_user_writable(&dest, previous.get(&installed)),
+            FilePolicy::UserWritable => plan_user_writable(&dest, prior),
             _ => (
-                plan_immutable(
-                    cas_dir,
-                    hash,
-                    object.size,
-                    &hex,
-                    &dest,
-                    file.executable,
-                    previous.get(&installed),
-                    |bytes| checks.advance(bytes),
-                )?,
+                plan_immutable(cas_dir, &wanted, &dest, prior, |bytes| {
+                    checks.advance(bytes)
+                })?,
                 false,
             ),
         };
@@ -990,14 +984,9 @@ fn prepare_sync(
             skipped += 1;
         }
         plan.push(PlanItem {
-            path: installed,
+            object: wanted,
             dest,
             policy,
-            algo: hash.algo,
-            hex,
-            value: hash.value.clone(),
-            size: object.size,
-            executable: file.executable,
             action,
             released,
         });
@@ -1006,17 +995,11 @@ fn prepare_sync(
     let mut needed: HashMap<(i32, String), Wanted> = HashMap::new();
     for item in &plan {
         if matches!(item.action, Action::Link | Action::Seed) {
+            let file = &item.object;
             needed
-                .entry((item.algo, item.hex.clone()))
-                .and_modify(|object| object.executable |= item.executable)
-                .or_insert_with(|| Wanted {
-                    hex: item.hex.clone(),
-                    algo: item.algo,
-                    value: item.value.clone(),
-                    executable: item.executable,
-                    size: item.size,
-                    path: item.path.clone(),
-                });
+                .entry((file.algo, file.hex.clone()))
+                .and_modify(|object| object.executable |= file.executable)
+                .or_insert_with(|| file.clone());
         }
     }
 
@@ -1156,13 +1139,14 @@ pub async fn sync(
 
     let mut ledger: Ledger = Ledger::new();
     let mut linked = 0u64;
-    for item in &plan {
+    for item in plan {
+        let file = item.object;
         cancelled(&cancel)?;
-        let cas_path = cas_dir.join(object_key(item.algo, &item.value)?);
+        let cas_path = cas_dir.join(object_key(file.algo, &file.value)?);
         let (placement, released) = match item.action {
             Action::Skip => (Placement::Copy, false),
             Action::Leave => {
-                let was_managed = previous.get(&item.path).is_some_and(|entry| {
+                let was_managed = previous.get(&file.path).is_some_and(|entry| {
                     entry.placement == Placement::Hardlink
                         || entry.class != FilePolicy::UserWritable as i32
                 });
@@ -1186,32 +1170,32 @@ pub async fn sync(
                                 ))
                             })?)
                     {
-                        materialize_writable(profile_dir, &item.dest, &item.dest, item.executable)?;
+                        materialize_writable(profile_dir, &item.dest, &item.dest, file.executable)?;
                     }
                 }
                 (Placement::Copy, item.released || existing.is_some())
             }
             Action::Link => {
                 let placement =
-                    materialize_immutable(profile_dir, &cas_path, &item.dest, item.executable)?;
+                    materialize_immutable(profile_dir, &cas_path, &item.dest, file.executable)?;
                 linked += 1;
                 (placement, false)
             }
             Action::Seed => {
-                materialize_writable(profile_dir, &cas_path, &item.dest, item.executable)?;
+                materialize_writable(profile_dir, &cas_path, &item.dest, file.executable)?;
                 linked += 1;
                 (Placement::Copy, true)
             }
         };
         ledger.insert(
-            item.path.clone(),
+            file.path,
             OwnedEntry {
-                object_hash: item.hex.clone(),
+                object_hash: file.hex,
                 class: item.policy as i32,
                 placement,
                 released,
-                size: item.size,
-                algo: item.algo,
+                size: file.size,
+                algo: file.algo,
             },
         );
     }
@@ -1560,36 +1544,31 @@ fn plan_user_writable(dest: &Path, previous: Option<&OwnedEntry>) -> (Action, bo
 
 fn plan_immutable(
     cas_dir: &Path,
-    hash: &Hash,
-    size: u64,
-    hex: &str,
+    file: &Wanted,
     dest: &Path,
-    executable: bool,
     previous: Option<&OwnedEntry>,
     on_bytes: impl FnMut(u64) -> Result<(), CoreError>,
 ) -> Result<Action, CoreError> {
-    let cas_path = cas_dir.join(object_key(hash.algo, &hash.value)?);
+    let cas_path = cas_dir.join(object_key(file.algo, &file.value)?);
     let Some(dest_meta) = safety::regular_metadata(dest)? else {
         return Ok(Action::Link);
     };
-    if !is_read_only(&dest_meta) || dest_meta.len() != size {
+    if !is_read_only(&dest_meta) || dest_meta.len() != file.size {
         return Ok(Action::Link);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if dest_meta.permissions().mode() & 0o111 != object_mode(executable) & 0o111 {
+        if dest_meta.permissions().mode() & 0o111 != object_mode(file.executable) & 0o111 {
             return Ok(Action::Link);
         }
     }
-    #[cfg(not(unix))]
-    let _ = executable;
     if same_file(dest, &cas_path) || has_hardlinks(dest, &dest_meta)? {
         return Ok(Action::Link);
     }
     if previous.is_some_and(|entry| {
-        entry.placement == Placement::Copy && entry.object_hash == hex && !entry.released
-    }) && file_matches_with(dest, hash.algo, hex, Some(size), on_bytes)?
+        entry.placement == Placement::Copy && entry.object_hash == file.hex && !entry.released
+    }) && file_matches_with(dest, file.algo, &file.hex, Some(file.size), on_bytes)?
     {
         Ok(Action::Skip)
     } else {
