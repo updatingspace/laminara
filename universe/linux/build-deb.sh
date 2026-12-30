@@ -4,7 +4,7 @@ set -eu
 binary=${1:?Provide the verified Linux release}
 out=${2:?Provide the output directory}
 version=$(cat ../../UNIVERSE_VERSION)
-revision=2
+revision=1
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$out" "$root/DEBIAN"

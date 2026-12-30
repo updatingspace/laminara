@@ -26,6 +26,8 @@ pub fn relaunch_target(layout: &InstallLayout) -> PathBuf {
 
 /// The set of releases this build follows. It is a part of every signed release.
 pub const CHANNEL: &str = env!("UU_UPDATE_CHANNEL");
+/// The packager reads this exact label from the binary before archiving.
+pub const DISTRIBUTION: &str = concat!("Universe/channel/", env!("UU_UPDATE_CHANNEL"), "/");
 
 /// Why the launcher cannot be confirmed as current. None of these is ever
 /// treated as "nothing to update".

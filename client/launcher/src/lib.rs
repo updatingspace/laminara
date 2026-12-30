@@ -33,6 +33,8 @@ pub fn run() {
     let _log_guard = log_dir.as_ref().and_then(|dir| logging::init(dir));
     tracing::info!(
         version = preload::VERSION,
+        distribution = laminara_core::update::DISTRIBUTION,
+        release = concat!("Universe/version/", env!("UNIVERSE_RELEASE"), "/"),
         engine = env!("LAMINARA_VERSION"),
         "launcher starting"
     );
