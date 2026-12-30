@@ -63,4 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+      - name: Проверка восстановления установленного лаунчера
+        if: runner.os == 'Linux'
+        run: sh ../universe/linux/test-launcher.sh
       - run: cargo test -p laminara-launcher-core -p laminara

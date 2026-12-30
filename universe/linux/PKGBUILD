@@ -1,6 +1,6 @@
 pkgname=updating-universe-bin
 pkgver=2.7.4
-pkgrel=1
+pkgrel=2
 pkgdesc='Updating Universe desktop launcher'
 arch=('x86_64')
 url='https://universe.updspace.com/download'
@@ -15,8 +15,8 @@ source=("UpdatingUniverse-linux-$pkgver::https://universe.updspace.com/objects/b
         'updating-universe' 'updating-universe.desktop' 'updating-universe.svg' 'LICENSE')
 noextract=("UpdatingUniverse-linux-$pkgver")
 sha256sums=('7797b1af03c2d755f2a94b5d0b6003ac55e58c4a839d722f54b83bea26a9a7df'
-            'd0b19883f2f6fdf3c9261e5d748d1ece159735b9d4f72eecb5078293e181b4f3'
-            'f8ff76b15c8fe029bd0d80f13400768fcc6fd30f15bb30037c4690477875a34d'
+            'baacab8b5941083302f40f89f5c02f33740249b8a56aab82c1e9c8476356d734'
+            '632a30ea0eaea9ed00787c884c0fa45e06ac349f40c14b1fcc7e5cc0781252bb'
             '790e4615b33128ee8cae30b41bde963831befd415e4d982bbed5553369675475'
             '0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0')
 

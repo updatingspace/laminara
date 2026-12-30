@@ -9,15 +9,38 @@ fi
 # The launcher updates itself by replacing its executable. Keep /usr read-only.
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/updating-universe/bin"
 app="$dir/UpdatingUniverse-linux"
-if [ ! -x "$app" ]; then
+repair=false
+if [ "${1:-}" = --repair ]; then
+    repair=true
+    shift
+fi
+if [ "$repair" = true ] || [ ! -x "$app" ]; then
     previous_umask=$(umask)
     umask 077
     mkdir -p "$dir"
+    if [ -L "$app" ] || { [ -e "$app" ] && [ ! -f "$app" ]; }; then
+        echo "Expected a regular file at $app" >&2
+        exit 1
+    fi
     tmp=$(mktemp "$dir/.launcher.XXXXXXXX")
     trap 'rm -f "$tmp"' EXIT
     install -m 700 /usr/lib/updating-universe/UpdatingUniverse-linux "$tmp"
-    # Concurrent first starts must not overwrite an installed update.
-    ln "$tmp" "$app" 2>/dev/null || test -x "$app"
+    if [ "$repair" = true ] && [ -f "$app" ]; then
+        # A package reinstall alone does not replace a failed self-update.
+        # Preserve the old executable before swapping in the packaged copy.
+        if [ ! -x "$app" ] || ! cmp -s "$tmp" "$app"; then
+            backup=$(mktemp -d "$dir/.recovery.XXXXXXXX")
+            ln -T "$app" "$backup/UpdatingUniverse-linux"
+            mv -fT "$tmp" "$app"
+            printf 'Saved previous launcher in %s\n' "$backup" >&2
+        fi
+    elif [ -f "$app" ] && [ ! -x "$app" ]; then
+        echo "Close the launcher and run updating-universe --repair" >&2
+        exit 1
+    else
+        # Concurrent first starts must not overwrite an installed update.
+        ln -T "$tmp" "$app" 2>/dev/null || test -x "$app"
+    fi
     rm -f "$tmp"
     trap - EXIT
     umask "$previous_umask"

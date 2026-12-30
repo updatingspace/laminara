@@ -4,6 +4,7 @@ set -eu
 binary=${1:?Provide the verified Linux release}
 out=${2:?Provide the output directory}
 version=$(cat ../../UNIVERSE_VERSION)
+revision=2
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$out" "$root/DEBIAN"
@@ -14,7 +15,7 @@ install -Dm644 updating-universe.svg "$root/usr/share/icons/hicolor/scalable/app
 install -Dm644 ../../LICENSE "$root/usr/share/doc/updating-universe/copyright"
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: updating-universe
-Version: $version-1
+Version: $version-$revision
 Architecture: amd64
 Maintainer: Updating Universe <43579963+m4tveevm@users.noreply.github.com>
 Section: games
@@ -25,4 +26,4 @@ Homepage: https://universe.updspace.com/download
 Description: Updating Universe desktop launcher
  Launch the game and manage updates for the current desktop user.
 CONTROL
-dpkg-deb --root-owner-group -Zxz -z4 --build "$root" "$out/updating-universe_${version}-1_amd64.deb"
+dpkg-deb --root-owner-group -Zxz -z4 --build "$root" "$out/updating-universe_${version}-${revision}_amd64.deb"

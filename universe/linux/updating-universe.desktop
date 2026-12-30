@@ -7,3 +7,9 @@ Exec=updating-universe
 Icon=updating-universe
 Terminal=false
 Categories=Game;
+Actions=Repair;
+
+[Desktop Action Repair]
+Name=Restore from installed package and launch
+Name[ru]=Восстановить из установленного пакета и запустить
+Exec=updating-universe --repair
