@@ -735,7 +735,7 @@ impl Core {
             .spawn()
             .map_err(|e| CoreError::Launch(format!("spawn java: {e}")))?;
         if let Some(mut view) = view {
-            view.running();
+            view.running(child.id());
             if let Some(id) = child.id() {
                 self.game_views.lock().unwrap().insert(id, view);
             }
