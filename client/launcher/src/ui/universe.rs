@@ -1484,6 +1484,16 @@ impl App {
 
     // ---- Project settings
 
+    fn shader_packs(&self, project: &str) -> Vec<String> {
+        shaders::list(&[
+            shaders::library(&self.state.data_dir),
+            self.state.core.game_dir(project).join("shaderpacks"),
+        ])
+        .into_iter()
+        .filter(|name| !name.to_lowercase().starts_with("complementaryreimagined"))
+        .collect()
+    }
+
     async fn load_settings(self: &Rc<Self>) {
         let (Some(project), Some(build)) = (self.selected_project(), self.selected_build()) else {
             let mut state = self.universe.state.borrow_mut();
@@ -1509,10 +1519,7 @@ impl App {
         } else {
             Ok((None, FeatureSelection::default()))
         };
-        let packs = shaders::list(&[
-            shaders::library(&self.state.data_dir),
-            self.state.core.game_dir(&project.id).join("shaderpacks"),
-        ]);
+        let packs = self.shader_packs(&project.id);
         let mut state = self.universe.state.borrow_mut();
         if state.settings_ticket != ticket {
             return;
@@ -1523,10 +1530,6 @@ impl App {
                 let mut prefs = state.prefs.project(&project.id);
                 let graphics = rules::has_all_toggles(&model);
                 let installed = self.universe.installed.unwrap_or(1);
-                let packs: Vec<String> = packs
-                    .into_iter()
-                    .filter(|name| !name.to_lowercase().starts_with("complementaryreimagined"))
-                    .collect();
                 prefs.memory_gib = prefs
                     .memory_gib
                     .filter(|amount| (1..=installed).contains(amount));
@@ -1747,22 +1750,37 @@ impl App {
 
     async fn pick_install_dir(self: &Rc<Self>) {
         let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Выбери папку для установки игр")
             .set_directory(self.state.core.install_dir())
             .set_parent(&self.window.window().window_handle());
         let Some(folder) = dialog.pick_folder().await else {
             return;
         };
-        let path = folder.path().to_string_lossy().into_owned();
+        let path = folder.path().to_path_buf();
+        if path == self.state.core.install_dir() {
+            return;
+        }
         let state = self.state.clone();
-        let done = on_core(async move {
-            accounts::require_idle(&state).await?;
-            commands::set_install_dir(&state, path).await
-        })
-        .await;
-        self.tell_care(match done {
-            Ok(()) => "Новая папка выбрана. Игра установится в неё при следующем запуске.".into(),
+        let done = on_core(async move { commands::set_install_dir(&state, path).await }).await;
+        let message = match done {
+            Ok(()) => {
+                let mut state = self.universe.state.borrow_mut();
+                if let Settings::Ready(editor) = &mut state.settings {
+                    editor.packs = self.shader_packs(&editor.project);
+                    if editor.now.pack.as_ref().is_some_and(|p| !editor.packs.contains(p)) {
+                        editor.now.pack = None;
+                    }
+                }
+                "Папка сохранена. Старые файлы останутся на месте.".to_string()
+            }
             Err(message) => message,
-        });
+        };
+        if self.universe.state.borrow().care.is_some() {
+            self.tell_care(message);
+        } else {
+            self.universe.state.borrow_mut().settings_status = message;
+            self.render();
+        }
     }
 
     // ---- Profile
@@ -2372,17 +2390,12 @@ impl App {
             shown.set_dialog_action(action(0).into());
             shown.set_dialog_second(action(1).into());
         }
+        shown.set_install_dir(
+            self.state.core.install_dir().to_string_lossy().as_ref().into(),
+        );
         shown.set_care_open(state.care.is_some());
         if let Some(status) = &state.care {
             shown.set_care_status(status.clone().into());
-            shown.set_install_dir(
-                self.state
-                    .core
-                    .install_dir()
-                    .to_string_lossy()
-                    .as_ref()
-                    .into(),
-            );
             shown.set_game_console(self.state.core.game_console());
         }
         drop(state);

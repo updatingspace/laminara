@@ -1158,11 +1158,13 @@ pub fn set_game_console(state: &AppState, enabled: bool) -> Result<(), String> {
         .map_err(|e| player_error("set game console", e))
 }
 
-pub async fn set_install_dir(state: &AppState, path: String) -> Result<(), String> {
-    state
-        .core
-        .set_install_dir(path.into())
-        .map_err(|e| player_error("set install dir", e))
+pub async fn set_install_dir(state: &AppState, path: PathBuf) -> Result<(), String> {
+    let _operation = state.auth.operation.lock().await;
+    crate::accounts::require_idle(state).await?;
+    state.core.set_install_dir(path).map_err(|error| {
+        tracing::warn!(%error, "не удалось сменить папку игр");
+        "Не удалось сохранить папку. Выбери папку с доступом на запись.".to_string()
+    })
 }
 
 pub fn set_build_memory(state: &AppState, profile: &str, gib: u32) -> Result<(), String> {

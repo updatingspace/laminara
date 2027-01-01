@@ -456,6 +456,35 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
+            HorizontalLayout {
+                padding-top: Room.tight ? 4px : 8px;
+                spacing: 12px;
+                Words {
+                    text: "Папка для игр";
+                    font-size: 15px;
+                    font-weight: 590;
+                }
+                Words {
+                    text: Universe.install-dir;
+                    horizontal-stretch: 1;
+                    preferred-width: 10px;
+                    font-size: 14px;
+                    color: Paint.dim;
+                    overflow: elide;
+                    accessible-role: text;
+                }
+                TextLink {
+                    text: "Изменить";
+                    size: 15px;
+                    inset: 8px;
+                    enabled: Store.phase == Phase.home && !Store.busy;
+                    opacity: self.enabled ? 1 : 0.42;
+                    clicked => {
+                        Universe.pick-install-dir();
+                    }
+                }
+            }
+
             if !Universe.settings-ready: HorizontalLayout {
                 padding-top: 24px;
                 spacing: 14px;

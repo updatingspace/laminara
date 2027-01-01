@@ -790,9 +790,15 @@ impl Core {
 
     pub fn set_install_dir(&self, path: PathBuf) -> Result<(), CoreError> {
         let mut next = ClientConfig::clone(&self.config.load());
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(CoreError::Config("invalid games directory".into()));
+        }
+        tempfile::tempfile_in(&path)?;
         next.install_dir = path;
+        next.game_dir = None;
         next.save(&self.paths.config_file())?;
         self.config.store(Arc::new(next));
+        *self.synced.lock().unwrap() = None;
         Ok(())
     }
 
@@ -993,6 +999,30 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn changing_games_root_persists_and_requires_a_new_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = test_core(tmp.path());
+        let original = core.profile_dir("AEF");
+        std::fs::create_dir_all(&original).unwrap();
+        let save = original.join("options.txt");
+        std::fs::write(&save, b"personal").unwrap();
+        *core.synced.lock().unwrap() = Some(("AEF".into(), "old".into()));
+        assert!(core.set_install_dir(save.clone()).is_err());
+        assert_eq!(core.synced_manifest("AEF").as_deref(), Some("old"));
+        assert_eq!(core.game_dir("AEF"), original);
+
+        let selected = tmp.path().join("Мои игры");
+        std::fs::create_dir(&selected).unwrap();
+        core.set_install_dir(selected.clone()).unwrap();
+        assert_eq!(core.synced_manifest("AEF"), None);
+        assert_eq!(core.game_dir("AEF"), selected.join("AEF"));
+        assert_eq!(core.profile_dir("AEF"), selected.join("AEF"));
+        assert_eq!(std::fs::read(save).unwrap(), b"personal");
+        let saved = ClientConfig::load(&core.paths.config_file()).unwrap();
+        assert_eq!(saved.install_dir, selected);
+    }
+
     fn ledger_entry(hash: &str) -> sync::OwnedEntry {
         sync::OwnedEntry {
             object_hash: hash.to_string(),
@@ -1052,6 +1082,9 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec();
+        let selected = tmp.path().join("Мои игры");
+        std::fs::create_dir(&selected).unwrap();
+        core.set_install_dir(selected.clone()).unwrap();
         let cached = core.cas_dir().join(&key);
         let serve = tokio::spawn(async move {
             for i in 0..5 {
@@ -1094,7 +1127,10 @@ mod tests {
             .await
             .unwrap();
         let profile = core.profile_dir("AEF");
+        assert_eq!(profile, selected.join("AEF"));
+        assert!(!tmp.path().join("install/AEF").exists());
         let installed = profile.join(sync::approved::catalogue_path("mods/base.jar"));
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
         let extra = profile.join("mods/other.jar");
         std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
         std::fs::write(&extra, b"personal").unwrap();
