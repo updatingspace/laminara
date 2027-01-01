@@ -135,7 +135,7 @@ component PersonRow inherits Rectangle {
 }
 
 component AccountMenu inherits Rectangle {
-    property <length> full: 9px + 44px + Universe.people.length * 51px + 7px + 53px + 48px + 48px + 9px;
+    property <length> full: 9px + 44px + Universe.people.length * 51px + 7px + (Universe.owner-login ? 0px : 53px) + 48px + 48px + 9px;
     property <float> shown: Universe.still ? 1 : 0;
     property <length> opened: Universe.still ? root.full : 60px;
     height: root.full;
@@ -181,10 +181,11 @@ component AccountMenu inherits Rectangle {
             x: 9px;
             y: 9px + 44px + Universe.people.length * 51px + 7px;
             width: parent.width - 18px;
-            height: 53px;
+            height: Universe.owner-login ? 0px : 53px;
+            visible: !Universe.owner-login;
             border-radius: 13px;
             ring-gap: -3px;
-            label: Universe.people.length >= 3 ? "Выбрать на сайте" : "Добавить персонажа";
+            label: Universe.owner-upgrade ? "Все персонажи ID" : Universe.people.length >= 3 ? "Выбрать на сайте" : "Добавить персонажа";
             enabled: !Store.busy;
             opacity: self.enabled ? 1 : 0.6;
             background: self.hover ? Paint.surface : transparent;
@@ -394,6 +395,6 @@ export component AccountLayer inherits Rectangle {
     AccountMenu {
         x: Frame.width - Frame.margin - self.width;
         y: (Frame.header - 44px) / 2 - 8px;
-        width: max(270px, root.widest + 52px);
+        width: max(310px, root.widest + 52px);
     }
 }

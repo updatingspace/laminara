@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use laminara_core::CoreError;
 use laminara_core::identity::{
-    Activity, Announcement, IdentityClient, IdentityError, PortalProject, SkinOrigin,
+    Activity, Announcement, Character, IdentityClient, IdentityError, PortalProject, SkinOrigin,
 };
 use laminara_core::proto::core::v1::FeatureModel;
 use laminara_core::skins;
@@ -277,6 +277,7 @@ fn demo_features() -> FeatureModel {
 
 #[derive(Clone)]
 pub struct Player {
+    pub characters: Option<Vec<Character>>,
     pub device_hint: Option<String>,
     pub skin: Skin,
     pub slim: bool,
@@ -290,6 +291,7 @@ pub struct Player {
 impl Player {
     pub fn unknown(alternate: bool) -> Self {
         Player {
+            characters: None,
             device_hint: None,
             skin: skin::stand_in(alternate),
             slim: false,
@@ -310,18 +312,56 @@ async fn texture(link: &str) -> Option<Skin> {
     }
 }
 
+fn checked_characters(characters: Option<Vec<Character>>, current: &str) -> Option<Vec<Character>> {
+    let list = characters?;
+    if list.len() > 3
+        || (!list.is_empty() && !list.iter().any(|entry| entry.uuid == current))
+        || list.iter().enumerate().any(|(i, entry)| {
+            uuid::Uuid::parse_str(&entry.uuid).is_err()
+                || entry.nickname.is_empty()
+                || list[..i].iter().any(|prior| prior.uuid == entry.uuid)
+        })
+    {
+        return None;
+    }
+    Some(list)
+}
+
+pub async fn characters(state: &AppState) -> Option<Vec<Character>> {
+    let (_, uuid, _) = state.auth.identity()?;
+    let (identity, access) = pass(state).await.ok()?;
+    let id = state.core.installation_id().ok()?;
+    let profile = identity
+        .player_on_installation(&access, &id, crate::preload::VERSION)
+        .await
+        .ok()?;
+    checked_characters(profile.characters, &uuid)
+}
+
 pub async fn player(state: &AppState) -> Player {
     let Some((_, uuid, _)) = state.auth.identity() else {
         return Player::unknown(false);
     };
     let mut player = Player::unknown(false);
     if let Ok((identity, access)) = pass(state).await {
-        match identity.player(&access).await {
+        let result = match state.core.installation_id() {
+            Ok(id) => {
+                identity
+                    .player_on_installation(&access, &id, crate::preload::VERSION)
+                    .await
+            }
+            Err(_) => identity.player(&access).await,
+        };
+        match result {
             Ok(found) => {
-                player.device_hint = found.device_hint().map(str::to_owned);
+                player.device_hint = found.device_hint().map(|device| match found.login_hint() {
+                    Some(login) => format!("{device} · Вход {login}"),
+                    None => device.to_owned(),
+                });
                 player.licensed = found
                     .licensed()
                     .map(|(link, slim)| (link.to_string(), slim));
+                player.characters = checked_characters(found.characters, &uuid);
                 player.slim = found.slim;
                 player.revision = found.revision;
                 player.known = true;
@@ -622,6 +662,105 @@ mod tests {
                 client_token: "client".into(),
             },
         })
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn owner_login_switches_both_ways_without_a_second_browser_request() {
+        use laminara_core::identity::{IssuedSession, LoginIntent};
+        use serde_json::{Value, json};
+        const FIRST: &str = "00000000-0000-3000-8000-000000000001";
+        const SECOND: &str = "00000000-0000-3000-8000-000000000002";
+        let session = |uuid: &str, name: &str| {
+            json!({
+                "account":{"uuid":uuid,"nickname":name,"owner_id":"a".repeat(32),"active_uuids":[FIRST,SECOND]},
+                "launcher":{"access":name,"refresh":name,"expires_at_unix_ms":4102444800000_i64},
+                "game":{"access_token":name,"client_token":"game"}
+            })
+        };
+        let initial: IssuedSession = serde_json::from_value(session(FIRST, "First")).unwrap();
+        let url = crate::universe::mock::session_api(move |path, headers, body| {
+            if path.ends_with("/GetChallenge") {
+                return (200, vec![]);
+            }
+            let input: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(input["installation_id"].as_str().unwrap().len(), 32);
+            let player = headers["authorization"].strip_prefix("Bearer ").unwrap();
+            let reply = match path {
+                "/v1/me/player" => json!({"nickname":player,"characters":[
+                    {"uuid":FIRST,"nickname":"First"},{"uuid":SECOND,"nickname":"Second"}
+                ]}),
+                "/v1/me/switch" => {
+                    let target = input["character_uuid"].as_str().unwrap();
+                    let next = match (player, target) {
+                        ("First", SECOND) => session(SECOND, "Second"),
+                        ("Second", FIRST) => session(FIRST, "First"),
+                        (_, "unavailable") => return (403, vec![]),
+                        _ => panic!("wrong character"),
+                    };
+                    json!({"status":"approved","session":next})
+                }
+                _ => panic!("unexpected request: {path}"),
+            };
+            (200, reply.to_string().into_bytes())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state(&dir, &url));
+        commands::adopt_session(&state, initial, LoginIntent::Owner)
+            .await
+            .unwrap();
+        for (uuid, name) in [(SECOND, "Second"), (FIRST, "First")] {
+            let roster = characters(&state).await.unwrap();
+            assert_eq!(roster.len(), 2);
+            assert!(
+                roster
+                    .iter()
+                    .any(|entry| entry.uuid == uuid && entry.nickname == name)
+            );
+            assert_eq!(state.core.saved_accounts().len(), 1);
+            let before = state.auth.identity();
+            assert!(
+                commands::switch_character(&state, "unavailable")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.auth.identity(), before);
+            commands::switch_character(&state, uuid).await.unwrap();
+            assert_eq!(state.auth.status().username.as_deref(), Some(name));
+            assert_eq!(state.auth.game_session().unwrap().uuid, uuid);
+            assert_eq!(
+                state.core.config().selected_account.as_ref().unwrap().uuid,
+                uuid
+            );
+            assert_eq!(state.core.saved_accounts().len(), 1);
+        }
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn restored_player_shows_the_installation_and_login_from_the_cabinet() {
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let url = crate::universe::mock::session_api(move |path, headers, body| {
+            assert_eq!(path, "/v1/me/player");
+            assert_eq!(headers["authorization"], "Bearer old");
+            sent.send(serde_json::from_slice::<serde_json::Value>(body).unwrap())
+                .unwrap();
+            (
+                200,
+                br#"{"nickname":"Player","device_label":"19ce40","login_label":"06ab19"}"#.to_vec(),
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir, &url);
+        signed_in(&state, i64::MAX);
+        let player = player(&state).await;
+        assert_eq!(player.device_hint.as_deref(), Some("19ce40 · Вход 06ab19"));
+        let body = seen.try_recv().unwrap();
+        assert_eq!(
+            body["installation_id"],
+            state.core.installation_id().unwrap()
+        );
+        assert_eq!(body["version"], crate::preload::VERSION);
     }
 
     #[cfg(not(feature = "demo"))]

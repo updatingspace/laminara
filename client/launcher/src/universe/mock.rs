@@ -333,6 +333,7 @@ impl World {
         json!({
             "nickname": nickname(person),
             "device_label": "19ce40",
+            "login_label": "06ab19",
             "skin_url": format!("{address}skins/{person}-{}.png", player.revision),
             "slim": player.slim,
             "linked_minecraft": link,
@@ -391,19 +392,7 @@ fn answer(world: &mut World, address: &str, request: Request) -> Reply {
                 Decision::Approved(person) => {
                     // The right to collect a session is used once.
                     attempt.decision = Decision::Spent;
-                    world.sessions.insert(token.clone(), person);
-                    Reply::json(json!({"status": "approved", "session": {
-                        "account": {
-                            "owner_id": "11111111111111111111111111111111",
-                            "uuid": format!("00000000-0000-3000-8000-00000000000{person}"),
-                            "nickname": nickname(person),
-                        },
-                        "launcher": {
-                            "access": token, "refresh": format!("{token}-r"),
-                            "expires_at_unix_ms": 4_102_444_800_000_i64,
-                        },
-                        "game": {"access_token": format!("{token}-g"), "client_token": "demo"},
-                    }}))
+                    login(world, token, person)
                 }
             }
         }
@@ -455,6 +444,27 @@ fn answer(world: &mut World, address: &str, request: Request) -> Reply {
     }
 }
 
+fn character_id(person: usize) -> String {
+    format!("00000000-0000-3000-8000-00000000000{person}")
+}
+
+fn login(world: &mut World, token: String, person: usize) -> Reply {
+    world.sessions.insert(token.clone(), person);
+    Reply::json(json!({"status": "approved", "session": {
+        "account": {
+            "owner_id": "11111111111111111111111111111111",
+            "uuid": character_id(person),
+            "nickname": nickname(person),
+            "active_uuids": (0..PEOPLE.len()).map(character_id).collect::<Vec<_>>(),
+        },
+        "launcher": {
+            "access": token, "refresh": format!("{token}-r"),
+            "expires_at_unix_ms": 4_102_444_800_000_i64,
+        },
+        "game": {"access_token": format!("{token}-g"), "client_token": "demo"},
+    }}))
+}
+
 fn member(
     world: &mut World,
     address: &str,
@@ -478,6 +488,22 @@ fn member(
         }
         ("GET", ["v1", "me", "projects"]) => {
             Reply::json(json!({"projects": world.projects(person)}))
+        }
+        ("POST", ["v1", "me", "switch"]) => {
+            let Some(target) = (0..PEOPLE.len())
+                .find(|&index| sent["character_uuid"] == character_id(index))
+            else {
+                return Reply::empty(403);
+            };
+            let next = world.token();
+            login(world, next, target)
+        }
+        ("POST", ["v1", "me", "player"]) => {
+            let mut profile = world.player(address, person);
+            profile["characters"] = Value::Array((0..PEOPLE.len())
+                .map(|index| json!({"uuid":character_id(index),"nickname":nickname(index)}))
+                .collect());
+            Reply::json(profile)
         }
         ("GET", ["v1", "me", "player"]) => Reply::json(world.player(address, person)),
         ("PUT", ["v1", "me", "skin"]) => {
@@ -597,6 +623,75 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn owner_login_falls_back_only_when_the_intent_is_unsupported() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for status in [400, 503] {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let capture = received.clone();
+            let address = serve(move |request| {
+                assert_eq!(request.path, "/v1/device-sessions");
+                assert!(!request.headers.contains_key("authorization"));
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["installation_id"], id);
+                lock(&capture).push(body["intent"].as_str().unwrap().to_owned());
+                Reply::empty(status)
+            });
+            let client = IdentityClient::new(&address).unwrap();
+            assert!(client.begin_owner_login(id).await.is_err());
+            if status == 400 {
+                assert_eq!(*lock(&received), ["owner", "sign_in"]);
+            } else {
+                assert_eq!(*lock(&received), ["owner"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identify_saved_player_and_fall_back_only_on_compatible_errors() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        for status in [200, 404, 405, 409, 401] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let capture = calls.clone();
+            let address = serve(move |request| {
+                assert_eq!(request.path, "/v1/me/player");
+                assert_eq!(request.headers["authorization"], "Bearer current");
+                lock(&capture).push(request.method.clone());
+                if request.method == "POST" {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&request.body).unwrap(),
+                        json!({"installation_id": ID, "platform": std::env::consts::OS, "version":"2.7.8"})
+                    );
+                    if status != 200 {
+                        return Reply::empty(status);
+                    }
+                    return Reply::json(
+                        json!({"nickname":"Rowan","device_label":"abcdef","login_label":"123456"}),
+                    );
+                }
+                Reply::json(json!({"nickname":"Rowan"}))
+            });
+            let client = IdentityClient::new(&address).unwrap();
+            let result = client.player_on_installation("current", ID, "2.7.8").await;
+            match status {
+                200 => {
+                    let profile = result.unwrap();
+                    assert_eq!(profile.device_hint(), Some("abcdef"));
+                    assert_eq!(profile.login_hint(), Some("123456"));
+                    assert_eq!(*lock(&calls), ["POST"]);
+                }
+                401 => {
+                    assert!(matches!(result, Err(IdentityError::LoginRequired)));
+                    assert_eq!(*lock(&calls), ["POST"]);
+                }
+                _ => {
+                    assert_eq!(result.unwrap().login_hint(), None);
+                    assert_eq!(*lock(&calls), ["POST", "GET"]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -69,11 +69,11 @@ export component WelcomePage inherits Rectangle {
         if Universe.login-step == LoginStep.intro && Universe.login-adding: VerticalLayout {
             spacing: 20px;
             Heading {
-                text: Universe.login-renewing ? "Подтверди вход" : Universe.people.length >= 3 ? "Выбор на сайте" : "Добавить персонажа";
+                text: Universe.login-renewing ? "Вход в UpdSpace ID" : Universe.people.length >= 3 ? "Выбор на сайте" : "Добавить персонажа";
             }
             Lead {
                 width: self.font-size * 22.2;
-                text: Universe.login-renewing ? "Выбери персонажа " + Universe.nickname + ". Если ты его удалил, выбери другого персонажа этого UpdSpace ID." : Universe.people.length >= 3 ? "Выбери персонажа этого UpdSpace ID в браузере. После входа список в лаунчере обновится." : "Выбери персонажа этого UpdSpace ID, создай нового или перенеси прежнего с AEF. Всего доступно три места.";
+                text: Universe.login-renewing ? "Подтверди свой UpdSpace ID один раз. После этого выбирай любого персонажа прямо в лаунчере." : Universe.people.length >= 3 ? "Выбери персонажа этого UpdSpace ID в браузере. После входа список в лаунчере обновится." : "Выбери персонажа этого UpdSpace ID, создай нового или перенеси прежнего с AEF. Всего доступно три места.";
             }
         }
         if Universe.login-step == LoginStep.intro: HorizontalLayout {
