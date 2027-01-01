@@ -50,6 +50,7 @@ type Result<T> = std::result::Result<T, IdentityError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginIntent {
+    Owner,
     SignIn,
     AddAccount,
 }
@@ -171,10 +172,21 @@ pub struct LinkedMinecraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Character {
+    pub uuid: String,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PortalPlayer {
+    /// Absent on older servers, empty until this installation has owner consent.
+    #[serde(default)]
+    pub characters: Option<Vec<Character>>,
     pub nickname: String,
     #[serde(default)]
     pub device_label: Option<String>,
+    #[serde(default)]
+    pub login_label: Option<String>,
     #[serde(default)]
     pub skin_url: Option<String>,
     #[serde(default)]
@@ -188,7 +200,15 @@ pub struct PortalPlayer {
 impl PortalPlayer {
     /// Display only. The cabinet shows the same six characters for this installation.
     pub fn device_hint(&self) -> Option<&str> {
-        self.device_label.as_deref().filter(|label| {
+        Self::suffix(&self.device_label)
+    }
+
+    pub fn login_hint(&self) -> Option<&str> {
+        Self::suffix(&self.login_label)
+    }
+
+    fn suffix(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|label| {
             label.len() == 6
                 && label
                     .bytes()
@@ -341,7 +361,10 @@ impl IdentityClient {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>)> {
-        let (status, body) = self.receive(request).await?;
+        Self::checked(self.receive(request).await?)
+    }
+
+    fn checked((status, body): (u16, Vec<u8>)) -> Result<(u16, Vec<u8>)> {
         match status {
             200..=299 => Ok((status, body)),
             401 => Err(IdentityError::LoginRequired),
@@ -360,6 +383,51 @@ impl IdentityClient {
 
     pub async fn begin(&self, intent: LoginIntent) -> Result<DeviceSession> {
         self.begin_request(intent, None, None).await
+    }
+
+    pub async fn begin_owner_login(&self, installation_id: &str) -> Result<DeviceSession> {
+        if !valid_opaque_id(installation_id) {
+            return Err(unavailable("invalid installation identifier"));
+        }
+        match self
+            .begin_request(LoginIntent::Owner, Some(installation_id), None)
+            .await
+        {
+            Err(IdentityError::Refused(reason)) if reason == "http 400" => {
+                self.begin_on_installation(installation_id, None).await
+            }
+            result => result,
+        }
+    }
+
+    pub async fn switch_character(
+        &self,
+        access: &str,
+        installation_id: &str,
+        uuid: &str,
+    ) -> Result<IssuedSession> {
+        let request = self
+            .http
+            .post(self.endpoint(&["v1", "me", "switch"]))
+            .bearer_auth(access)
+            .json(&serde_json::json!({
+                "installation_id": installation_id,
+                "character_uuid": uuid,
+            }));
+        let reply: DeviceResult = self.json(request).await?;
+        match reply {
+            DeviceResult::Approved { session }
+                if session.account.uuid == uuid
+                    && session.account.active_uuids.is_some()
+                    && !session.launcher.access.is_empty()
+                    && !session.launcher.refresh.is_empty()
+                    && !session.game.access_token.is_empty()
+                    && !session.game.client_token.is_empty() =>
+            {
+                Ok(*session)
+            }
+            _ => Err(unavailable("invalid character switch reply")),
+        }
     }
 
     /// A character may only be added to an already authenticated installation.
@@ -536,6 +604,35 @@ impl IdentityClient {
         Ok(reply.projects)
     }
 
+    /// Upgrade a saved session without a new approval or a lifetime extension.
+    pub async fn player_on_installation(
+        &self,
+        access: &str,
+        installation_id: &str,
+        version: &str,
+    ) -> Result<PortalPlayer> {
+        if !valid_opaque_id(installation_id) {
+            return self.player(access).await;
+        }
+        let request = self
+            .http
+            .post(self.endpoint(&["v1", "me", "player"]))
+            .bearer_auth(access)
+            .json(&serde_json::json!({
+                "installation_id": installation_id,
+                "platform": std::env::consts::OS,
+                "version": version,
+            }));
+        let reply = self.receive(request).await?;
+        // A previous API only accepts GET. Keep the profile readable on a
+        // conflicting installation too, without trying to move its binding.
+        if matches!(reply.0, 404 | 405 | 409) {
+            return self.player(access).await;
+        }
+        let (_, body) = Self::checked(reply)?;
+        serde_json::from_slice(&body).map_err(|_| unavailable("unexpected reply"))
+    }
+
     pub async fn player(&self, access: &str) -> Result<PortalPlayer> {
         self.json(
             self.http
@@ -664,7 +761,9 @@ mod tests {
     #[test]
     fn licence_needs_a_link_the_same_name_and_a_skin() {
         let mut player = PortalPlayer {
+            characters: None,
             device_label: None,
+            login_label: None,
             nickname: "Rowan".into(),
             skin_url: None,
             slim: false,

@@ -322,6 +322,9 @@ pub async fn begin_login(
         tracing::warn!(%error, "не удалось прочитать идентификатор установки");
         IdentityError::Unavailable("installation identifier unavailable".into())
     })?;
+    if intent == LoginIntent::Owner {
+        return identity.begin_owner_login(&id).await;
+    }
     if intent == LoginIntent::SignIn {
         return identity.begin_on_installation(&id, None).await;
     }
@@ -347,6 +350,48 @@ pub async fn adopt_session(
     intent: LoginIntent,
 ) -> Result<(), String> {
     let _operation = state.auth.operation.lock().await;
+    save_session(state, issued, intent, false).await
+}
+
+/// Keep the old credentials and selection until the new pair has been saved.
+/// The first identified profile request completes the switch on the server.
+pub async fn switch_character(state: &Arc<AppState>, uuid: &str) -> Result<(), String> {
+    let _operation = state.auth.operation.lock().await;
+    crate::accounts::require_idle(state).await?;
+    let identity = state.identity.as_ref().ok_or("Сервис входа недоступен.")?;
+    let id = state
+        .core
+        .installation_id()
+        .map_err(|_| "Не удалось определить устройство.")?;
+    renew_for_request(state)
+        .await
+        .map_err(|error| player_error("switch character", error))?;
+    let access = state.auth.access().ok_or("Подтверди вход в UpdSpace ID.")?;
+    let issued = identity
+        .switch_character(&access, &id, uuid)
+        .await
+        .map_err(|error| match error {
+            IdentityError::LoginRequired => "Вход истёк. Войди в UpdSpace ID заново.",
+            IdentityError::AccessChanged => {
+                "Персонаж недоступен. Открой список персонажей ещё раз."
+            }
+            IdentityError::SlowDown => crate::service::SLOW_DOWN,
+            _ => "Не удалось сменить персонажа. Проверь соединение и повтори попытку.",
+        })?;
+    let access = issued.launcher.access.clone();
+    let result = save_session(state, issued, LoginIntent::AddAccount, true).await;
+    if result.is_err() {
+        let _ = identity.revoke(&access).await;
+    }
+    result
+}
+
+async fn save_session(
+    state: &Arc<AppState>,
+    issued: IssuedSession,
+    intent: LoginIntent,
+    switching: bool,
+) -> Result<(), String> {
     crate::accounts::require_idle(state).await?;
     let uuid = issued.account.uuid.clone();
     let name = issued.account.nickname.clone();
@@ -365,13 +410,16 @@ pub async fn adopt_session(
         .ok_or("Адрес игрового сервиса не настроен")?;
     let mut saved = state.core.saved_accounts();
     saved.retain(|account| account.endpoint_id == endpoint_id);
-    let obsolete = crate::accounts::validate_login(
+    let mut obsolete = crate::accounts::validate_login(
         selected.as_ref().filter(|_| active.is_some()),
         &saved,
         &issued.account,
         intent,
     )?;
 
+    if switching && let Some((_, current, _)) = active {
+        obsolete.push(current);
+    }
     let change = crate::auth::CredentialChange::new(&state.core);
     state
         .core

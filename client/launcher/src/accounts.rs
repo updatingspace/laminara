@@ -99,6 +99,13 @@ pub fn validate_login(
     if let Some(current) = active {
         let removed =
             owner(current) == Some(id) && roster.is_some_and(|ids| !ids.contains(&current.uuid));
+        if intent == LoginIntent::Owner
+            && owner(current).is_none()
+            && current.uuid != issued.uuid
+            && !roster.is_some_and(|ids| ids.contains(&current.uuid))
+        {
+            return Err("Подтверди тот же UpdSpace ID, что и в лаунчере.".into());
+        }
         if owner(current).is_some_and(|current_id| current_id != id)
             || (intent == LoginIntent::SignIn && current.uuid != issued.uuid && !removed)
         {

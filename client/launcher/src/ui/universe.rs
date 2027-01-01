@@ -452,6 +452,7 @@ impl App {
         on!(on_toggle_accounts, |app| {
             commands::record_activity(&app.state);
             app.universe.state.borrow_mut().accounts_open = true;
+            app.spawn(|app| async move { app.refresh_characters().await });
             app.render()
         });
         on!(on_close_accounts, |app| app.close_accounts());
@@ -789,6 +790,20 @@ impl App {
         shown.set_notice_open(false);
     }
 
+    async fn refresh_characters(self: &Rc<Self>) {
+        let state = self.state.clone();
+        let generation = state.auth.generation();
+        let Some(characters) = on_core(async move { service::characters(&state).await }).await
+        else {
+            return;
+        };
+        if generation == self.state.auth.generation() && self.universe.state.borrow().accounts_open
+        {
+            self.universe.state.borrow_mut().player.characters = Some(characters);
+            self.render();
+        }
+    }
+
     async fn choose_account(self: &Rc<Self>, uuid: String, place: i32) {
         if !self.begin_account_operation() {
             return;
@@ -796,7 +811,22 @@ impl App {
         self.render();
         let state = self.state.clone();
         let target = uuid.clone();
-        let switched = on_core(async move { accounts::switch_account(&state, target).await }).await;
+        let shared = self
+            .universe
+            .state
+            .borrow()
+            .player
+            .characters
+            .as_ref()
+            .is_some_and(|list| !list.is_empty());
+        let switched = on_core(async move {
+            if shared {
+                commands::switch_character(&state, &target).await
+            } else {
+                accounts::switch_account(&state, target).await.map(drop)
+            }
+        })
+        .await;
         match switched {
             Ok(_) => {
                 let page = self.universe.state.borrow().page;
@@ -836,7 +866,9 @@ impl App {
             let mut state = self.universe.state.borrow_mut();
             state.accounts_open = false;
             state.returning = Some(state.page);
-            state.confirming = state.signed_out || accounts::needs_confirmation(&self.state);
+            state.confirming = state.signed_out
+                || state.player.characters.is_some()
+                || accounts::needs_confirmation(&self.state);
             state.page = Page::Welcome;
             state.login_notice.clear();
             state.restore_available = false;
@@ -913,7 +945,7 @@ impl App {
             let intent = if state.returning.is_some() && !state.confirming {
                 LoginIntent::AddAccount
             } else {
-                LoginIntent::SignIn
+                LoginIntent::Owner
             };
             (ticket, intent)
         };
@@ -2310,24 +2342,34 @@ impl App {
 
         // Accounts: the current one first.
         let current = model.account.as_ref().map(|account| account.uuid.clone());
-        let mut people = accounts::visible(&self.state);
-        people.sort_by_key(|account| Some(&account.uuid) != current.as_ref());
-        for account in &people {
-            if !state.faces.contains_key(&account.uuid) {
-                let face = service::known_face(&self.state, &account.uuid)
-                    .unwrap_or_else(|| skin::face(&skin::stand_in(false)));
-                state
-                    .faces
-                    .insert(account.uuid.clone(), skin::portrait(&face));
-            }
-        }
-        let people: Vec<Person> = people
+        let roster = state.player.characters.as_ref();
+        shown.set_owner_login(roster.is_some_and(|list| !list.is_empty()));
+        shown.set_owner_upgrade(roster.is_some_and(Vec::is_empty));
+        let mut characters: Vec<_> = match roster {
+            Some(list) if !list.is_empty() => list
+                .iter()
+                .map(|person| (person.uuid.clone(), person.nickname.clone()))
+                .collect(),
+            _ => accounts::visible(&self.state)
+                .into_iter()
+                .map(|account| (account.uuid, account.name))
+                .collect(),
+        };
+        characters.sort_by_key(|(uuid, _)| Some(uuid) != current.as_ref());
+        let people: Vec<Person> = characters
             .into_iter()
-            .map(|account| Person {
-                face: state.faces.get(&account.uuid).cloned().unwrap_or_default(),
-                current: Some(&account.uuid) == current.as_ref(),
-                handle: account.uuid.into(),
-                name: account.name.into(),
+            .map(|(uuid, name)| {
+                let face = state.faces.entry(uuid.clone()).or_insert_with(|| {
+                    let face = service::known_face(&self.state, &uuid)
+                        .unwrap_or_else(|| skin::face(&skin::stand_in(false)));
+                    skin::portrait(&face)
+                });
+                Person {
+                    face: face.clone(),
+                    current: Some(&uuid) == current.as_ref(),
+                    handle: uuid.into(),
+                    name: name.into(),
+                }
             })
             .collect();
         if let Some(person) = people.first().filter(|person| person.current) {
