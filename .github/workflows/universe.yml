@@ -22,8 +22,8 @@ jobs:
         include:
           - {os: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-gnu}
           - {os: windows-2025, platform: windows-x64, target: x86_64-pc-windows-msvc}
-          - {os: macos-15, platform: mac-os-arm64, target: aarch64-apple-darwin}
-          - {os: macos-15, platform: mac-os, target: x86_64-apple-darwin}
+          - {os: macos-15-intel, platform: mac-os-arm64, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, platform: mac-os, target: x86_64-apple-darwin}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
