@@ -3,6 +3,8 @@ use super::*;
 use std::fs;
 
 const CATALOGUE: &str = ".universe-approved";
+const LAUNCH_PREFIX: &str = "launch-";
+const PREFERENCES_EXTENSION: &str = "preferences";
 
 pub fn is_aef(profile: &Path) -> bool {
     profile
@@ -85,6 +87,104 @@ struct Preference {
     original: Option<blake3::Hash>,
 }
 
+// The launcher may exit before Java. Keep the original fingerprints outside
+// the launch directory so the next run can apply the same conflict checks.
+#[derive(Serialize, Deserialize)]
+struct PendingPreferences {
+    pid: u32,
+    game: PathBuf,
+    originals: BTreeMap<String, Option<[u8; 32]>>,
+}
+
+impl PendingPreferences {
+    fn save(view: &GameView, pid: u32) -> Result<(), CoreError> {
+        let Some(first) = view.preferences.first() else {
+            return Ok(());
+        };
+        let game = first
+            .target
+            .parent()
+            .ok_or(CoreError::Untrusted)?
+            .to_owned();
+        let mut originals = BTreeMap::new();
+        for pref in &view.preferences {
+            let name = pref
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(CoreError::Untrusted)?;
+            originals.insert(name.to_owned(), pref.original.map(|hash| *hash.as_bytes()));
+        }
+        let bytes = serde_json::to_vec(&Self {
+            pid,
+            game,
+            originals,
+        })
+        .map_err(|error| CoreError::Launch(error.to_string()))?;
+        crate::privatefile::write(&view.preferences_path(), &bytes)?;
+        Ok(())
+    }
+
+    fn recover(state: &Path, game: &Path, names: &[&str]) -> Result<(), CoreError> {
+        for entry in fs::read_dir(state)? {
+            let record = entry?.path();
+            if record.extension().and_then(|ext| ext.to_str()) != Some(PREFERENCES_EXTENSION) {
+                continue;
+            }
+            let root = record.with_extension("");
+            let Some(id) = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(LAUNCH_PREFIX))
+            else {
+                continue;
+            };
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if let Err(error) = Self::restore(&record, &root, game, names) {
+                tracing::warn!(%error, "не удалось восстановить настройки прошлого запуска");
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(record: &Path, root: &Path, game: &Path, names: &[&str]) -> Result<(), CoreError> {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let pending: Self = serde_json::from_reader(safety::read_private(record)?)
+            .map_err(|error| CoreError::Launch(error.to_string()))?;
+        if pending.game != game {
+            return Ok(());
+        }
+        let pid = Pid::from_u32(pending.pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        if system.process(pid).is_some() {
+            return Ok(());
+        }
+        // Only restore names validated against the current signed manifest.
+        for &name in names {
+            let Some(original) = pending.originals.get(name) else {
+                continue;
+            };
+            let pref = Preference {
+                path: root.join(name),
+                target: game.join(name),
+                original: original.map(blake3::Hash::from_bytes),
+            };
+            safety::check_parents(root, &pref.path, false)?;
+            pref.finish_or_warn();
+        }
+        safety::remove_file(record)?;
+        Ok(())
+    }
+}
+
 impl Preference {
     fn fingerprint(file: &Path) -> Result<Option<blake3::Hash>, CoreError> {
         if safety::regular_metadata(file)?.is_none() {
@@ -111,6 +211,12 @@ impl Preference {
             target,
             original,
         })
+    }
+
+    fn finish_or_warn(&self) {
+        if let Err(error) = self.finish() {
+            tracing::warn!(%error, path = %self.path.display(), "копия настройки оставлена в папке игры");
+        }
     }
 
     fn finish(&self) -> Result<(), CoreError> {
@@ -174,8 +280,17 @@ fn share_directory(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 impl GameView {
-    pub(crate) fn running(&mut self) {
+    fn preferences_path(&self) -> PathBuf {
+        self.root.with_extension(PREFERENCES_EXTENSION)
+    }
+
+    pub(crate) fn running(&mut self, pid: Option<u32>) {
         self.running = true;
+        if let Some(pid) = pid {
+            if let Err(error) = PendingPreferences::save(self, pid) {
+                tracing::warn!(%error, "не удалось записать данные для восстановления настроек");
+            }
+        }
     }
 
     pub(crate) fn finished(mut self) {
@@ -193,8 +308,9 @@ impl GameView {
         let state = profile.join(".laminara");
         safety::create_root(&state)?;
         safety::create_root(game)?;
+        let game = std::path::absolute(game)?;
         let draft = tempfile::Builder::new()
-            .prefix("launch-")
+            .prefix(LAUNCH_PREFIX)
             .tempdir_in(&state)?;
         let mods = draft.path().join("mods");
         fs::create_dir(&mods)?;
@@ -228,6 +344,7 @@ impl GameView {
         };
         // Only explicitly writable, top-level paths may be shared. Never walk
         // the user's game directory to construct the classpath or the mod list.
+        let mut names = Vec::new();
         for entry in manifest
             .user_writable
             .iter()
@@ -239,7 +356,7 @@ impl GameView {
             if name.contains('/') || is_mod(name) || name.eq_ignore_ascii_case(CATALOGUE) {
                 return Err(CoreError::Untrusted);
             }
-            let target = std::path::absolute(game.join(name))?;
+            let target = game.join(name);
             let link = view.root.join(name);
             if view.links.iter().any(|(path, _)| path == &link) {
                 continue;
@@ -249,8 +366,13 @@ impl GameView {
                 share_directory(&target, &link)?;
                 view.links.push((link, target));
             } else {
-                view.preferences.push(Preference::stage(link, target)?);
+                names.push(name);
             }
+        }
+        PendingPreferences::recover(&state, &game, &names)?;
+        for name in names {
+            view.preferences
+                .push(Preference::stage(view.root.join(name), game.join(name))?);
         }
         Ok(view)
     }
@@ -280,10 +402,9 @@ impl Drop for GameView {
         // Never recursively delete a directory to which the game had access.
         // Preserve any changed or newly created file, including replacement links.
         for pref in &self.preferences {
-            if let Err(error) = pref.finish() {
-                tracing::warn!(%error, path = %pref.path.display(), "копия настройки оставлена в папке игры");
-            }
+            pref.finish_or_warn();
         }
+        let _ = safety::remove_file(&self.preferences_path());
         for (link, target) in &self.links {
             if fs::symlink_metadata(link).is_ok_and(|m| safety::is_link(&m))
                 && same_file(link, target)
@@ -320,31 +441,34 @@ mod tests {
     use prost::Message;
 
     fn signed(cas: &Path) -> Manifest {
-        let files = [
-            ("base", b"official".as_slice()),
-            ("extra", b"approved".as_slice()),
-        ]
-        .into_iter()
-        .map(|(name, bytes)| {
-            let hash = Hash {
-                algo: HashAlgo::Blake3 as i32,
-                value: blake3::hash(bytes).as_bytes().to_vec(),
-            };
-            let object = cas.join(object_key(hash.algo, &hash.value).unwrap());
-            fs::create_dir_all(object.parent().unwrap()).unwrap();
-            fs::write(&object, bytes).unwrap();
-            set_mode(&object, 0o444);
-            ManifestFile {
-                path: format!("mods/{name}.jar"),
-                object: Some(ObjectRef {
-                    hash: Some(hash),
-                    size: bytes.len() as u64,
-                }),
-                policy: FilePolicy::Enforced as i32,
-                ..Default::default()
-            }
-        })
-        .collect();
+        signed_with_base(cas, b"official")
+    }
+
+    fn signed_with_base(cas: &Path, base: &[u8]) -> Manifest {
+        let files = [("base", base), ("extra", b"approved".as_slice())]
+            .into_iter()
+            .map(|(name, bytes)| {
+                let hash = Hash {
+                    algo: HashAlgo::Blake3 as i32,
+                    value: blake3::hash(bytes).as_bytes().to_vec(),
+                };
+                let object = cas.join(object_key(hash.algo, &hash.value).unwrap());
+                fs::create_dir_all(object.parent().unwrap()).unwrap();
+                if !object.exists() {
+                    fs::write(&object, bytes).unwrap();
+                    set_mode(&object, 0o444);
+                }
+                ManifestFile {
+                    path: format!("mods/{name}.jar"),
+                    object: Some(ObjectRef {
+                        hash: Some(hash),
+                        size: bytes.len() as u64,
+                    }),
+                    policy: FilePolicy::Enforced as i32,
+                    ..Default::default()
+                }
+            })
+            .collect();
         let manifest = Manifest {
             files,
             loader: "neoforge".into(),
@@ -544,13 +668,16 @@ for f in "$2"/mods/*.jar; do printf "%s\n" "${f##*/}"; done
         install(&profile, &cas, &manifest, &selection).await;
         let mut first = GameView::prepare(&profile, &game, &manifest, &selection).unwrap();
         let old = first.root.clone();
-        first.running();
+        first.running(Some(std::process::id()));
+        let record = first.preferences_path();
+        assert!(record.is_file());
         fs::write(old.join("new"), b"fov:90").unwrap();
         fs::rename(old.join("new"), old.join("options.txt")).unwrap();
         fs::write(old.join("config/sound.toml"), b"ambient=false").unwrap();
         fs::write(old.join("saves/inventory"), b"items").unwrap();
         first.finished();
         assert!(!old.exists());
+        assert!(!record.exists());
         let next = GameView::prepare(&profile, &game, &manifest, &selection).unwrap();
         assert_eq!(fs::read(next.root.join("options.txt")).unwrap(), b"fov:90");
         assert_eq!(
@@ -565,6 +692,54 @@ for f in "$2"/mods/*.jar; do printf "%s\n" "${f##*/}"; done
         fs::rename(next.root.join("new"), next.root.join("options.txt")).unwrap();
         next.finished();
         assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"fov:70");
+    }
+
+    #[tokio::test]
+    async fn narrator_choice_survives_launcher_exit_pack_update_and_preset_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("AEF");
+        let cas = temp.path().join("cache");
+        let manifest = signed(&cas);
+        let mut selection = FeatureSelection::default();
+        install(&profile, &cas, &manifest, &selection).await;
+        let mut first = GameView::prepare(&profile, &profile, &manifest, &selection).unwrap();
+        let root = first.root.clone();
+        let record = first.preferences_path();
+        let mut child = std::process::Command::new("sh")
+            .current_dir(&root)
+            .args(["-c", "cat > new && mv new options.txt"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        first.running(Some(child.id()));
+        drop(first);
+
+        // Minecraft can finish saving after the launcher has already closed.
+        let options = "version:3955\nonboardAccessibility:false\nnarrator:0\nlang:ru_ru\n";
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), options.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!profile.join("options.txt").exists());
+        let manifest = signed_with_base(&cas, b"updated");
+        selection
+            .selected
+            .insert("client".into(), vec!["extra".into()]);
+        install(&profile, &cas, &manifest, &selection).await;
+        let next = GameView::prepare(&profile, &profile, &manifest, &selection).unwrap();
+        assert_eq!(
+            fs::read(next.root.join("mods/base.jar")).unwrap(),
+            b"updated"
+        );
+        assert!(next.root.join("mods/extra.jar").is_file());
+        assert!(!record.exists());
+        assert_eq!(
+            fs::read_to_string(next.root.join("options.txt")).unwrap(),
+            options
+        );
+        next.finished();
+        assert_eq!(
+            fs::read_to_string(profile.join("options.txt")).unwrap(),
+            options
+        );
     }
 
     #[tokio::test]
@@ -585,16 +760,64 @@ for f in "$2"/mods/*.jar; do printf "%s\n" "${f##*/}"; done
         assert_eq!(fs::read(&updated).unwrap(), b"game");
         assert_eq!(fs::read(&original).unwrap(), b"changed outside");
         let mut next = GameView::prepare(&profile, &profile, &manifest, &selection).unwrap();
-        next.running();
+        next.running(Some(std::process::id()));
         let root = next.root.clone();
+        let record = next.preferences_path();
         drop(next);
+        fs::write(root.join("options.txt"), b"still playing").unwrap();
+        let other = GameView::prepare(&profile, &profile, &manifest, &selection).unwrap();
+        assert!(record.is_file());
+        assert_eq!(
+            fs::read(other.root.join("options.txt")).unwrap(),
+            b"changed outside"
+        );
         assert!(root.join("mods/base.jar").is_file());
         assert!(root.join("saves").is_dir());
         assert_eq!(
             fs::read(root.join("options.txt")).unwrap(),
-            b"changed outside"
+            b"still playing"
         );
         assert_eq!(fs::read(updated).unwrap(), b"game");
+    }
+
+    #[tokio::test]
+    async fn recovery_respects_external_edits_and_rejects_replaced_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("AEF");
+        let game = temp.path().join("separate game");
+        let cas = temp.path().join("cache");
+        let mut manifest = signed(&cas);
+        manifest
+            .user_writable
+            .extend(["servers.dat".into(), "optionsof.txt".into()]);
+        let selection = FeatureSelection::default();
+        install(&profile, &cas, &manifest, &selection).await;
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("options.txt"), "onboardAccessibility:true").unwrap();
+        fs::write(game.join("servers.dat"), b"old").unwrap();
+        let mut view = GameView::prepare(&profile, &game, &manifest, &selection).unwrap();
+        let root = view.root.clone();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        view.running(Some(child.id()));
+        drop(view);
+        fs::write(root.join("options.txt"), "onboardAccessibility:false").unwrap();
+        fs::write(root.join("servers.dat"), b"game").unwrap();
+        fs::write(game.join("servers.dat"), b"external").unwrap();
+        std::os::unix::fs::symlink(game.join("servers.dat"), root.join("optionsof.txt")).unwrap();
+        child.wait().unwrap();
+
+        let next = GameView::prepare(&profile, &game, &manifest, &selection).unwrap();
+        assert_eq!(
+            fs::read_to_string(next.root.join("options.txt")).unwrap(),
+            "onboardAccessibility:false"
+        );
+        assert_eq!(
+            fs::read(next.root.join("servers.dat")).unwrap(),
+            b"external"
+        );
+        assert_eq!(fs::read(root.join("servers.dat")).unwrap(), b"game");
+        assert!(!game.join("optionsof.txt").exists());
+        assert!(root.join("optionsof.txt").is_symlink());
     }
 
     #[test]
