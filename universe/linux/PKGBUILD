@@ -1,5 +1,5 @@
 pkgname=updating-universe-bin
-pkgver=2.7.7
+pkgver=2.7.8
 pkgrel=1
 pkgdesc='Updating Universe desktop launcher'
 arch=('x86_64')
@@ -11,10 +11,10 @@ depends=('glibc>=2.39' 'libgcc' 'fontconfig' 'libxkbcommon' 'libxkbcommon-x11'
 provides=("updating-universe=$pkgver")
 conflicts=('updating-universe')
 options=('!strip' '!debug')
-source=("UpdatingUniverse-linux-$pkgver::https://universe.updspace.com/objects/blake3/da/34/da345249c220ef4c3814f26564b4028238cb933df51987d94cbcfdaf40cb2b04"
+source=("UpdatingUniverse-linux-$pkgver::https://universe.updspace.com/objects/blake3/77/68/776861e0bbbe76e15c12d0ab41028e36deb4f124adbbc6f08adef37aa06dbed4"
         'updating-universe' 'updating-universe.desktop' 'updating-universe.svg' 'LICENSE')
 noextract=("UpdatingUniverse-linux-$pkgver")
-sha256sums=('17568b8bb7c697575bbbc8e4e5a86ecd0ad1e9c46dedd40b0e89ec9a12bb0f91'
+sha256sums=('d860503bd01bef506415888b09701e7a30e519df7be5495feefcfa5d629aeceb'
             'baacab8b5941083302f40f89f5c02f33740249b8a56aab82c1e9c8476356d734'
             '632a30ea0eaea9ed00787c884c0fa45e06ac349f40c14b1fcc7e5cc0781252bb'
             '790e4615b33128ee8cae30b41bde963831befd415e4d982bbed5553369675475'
