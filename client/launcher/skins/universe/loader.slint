@@ -1,36 +1,6 @@
 import { Loader } from "@laminara/contract.slint";
 import { Paint, Words, Press } from "base.slint";
 
-component Tab inherits Press {
-    in property <string> text;
-    in property <bool> on;
-    label: root.text;
-    checkable: true;
-    checked: root.on;
-    // The window ends at the edge of the pill, so the ring stays inside.
-    ring-gap: -3px;
-    height: 38px;
-    width: words.preferred-width + 28px;
-    border-radius: 19px;
-    border-width: root.on ? 0 : 1px;
-    border-color: #444651;
-    background: root.on ? Paint.gold : root.hover ? #363842 : #262832;
-    words := Words {
-        text: root.text;
-        font-size: 14px;
-        color: root.on ? Paint.gold-ink : Paint.ink;
-    }
-    if root.focused && root.on: Rectangle {
-        x: 5px;
-        y: 5px;
-        width: parent.width - 10px;
-        height: parent.height - 10px;
-        border-radius: 14px;
-        border-width: 2px;
-        border-color: Paint.gold-ink;
-    }
-}
-
 component Choice inherits Press {
     in property <string> text;
     in property <bool> main;
@@ -53,20 +23,14 @@ component Name inherits Words {
     accessible-role: none;
 }
 
-// The square and the tabs under it, as in the approved sketch. The space around
-// the tabs is cut away by the system where it can do that.
 export component LoaderWindow inherits Window {
     title: "Updating Universe";
     icon: @image-url("icons/orbit.svg");
     no-frame: true;
     width: 392px;
-    height: 444px;
+    height: 392px;
     background: Paint.bg;
     default-font-family: Platform.os == OperatingSystemType.macos ? "System Font" : Platform.os == OperatingSystemType.windows ? "Segoe UI" : "Inter Variable";
-
-    out property <length> tabs-left: tabs.x;
-    out property <length> tab-first: first.width;
-    out property <length> tab-second: second.width;
 
     sans := Text {
         visible: false;
@@ -219,27 +183,6 @@ export component LoaderWindow inherits Window {
                         Loader.leave();
                     }
                 }
-            }
-        }
-    }
-    tabs := HorizontalLayout {
-        x: (parent.width - self.width) / 2;
-        y: 406px;
-        width: self.preferred-width;
-        height: 38px;
-        spacing: 8px;
-        first := Tab {
-            text: "Лаунчер";
-            on: Loader.tab == 0;
-            clicked => {
-                Loader.pick(0);
-            }
-        }
-        second := Tab {
-            text: "Медиа";
-            on: Loader.tab == 1;
-            clicked => {
-                Loader.pick(1);
             }
         }
     }

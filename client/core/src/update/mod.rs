@@ -282,6 +282,81 @@ use crate::error::{CoreError, describe};
 use crate::transport::Transport;
 use std::path::{Path, PathBuf};
 
+/// Keep one verified Linux payload across restarts, including when two
+/// portable copies live in different directories. Never cache private Preview.
+pub(crate) async fn obtain_artifact(
+    transport: &Transport,
+    base_url: &str,
+    artifact: &LauncherArtifact,
+    staging: &Path,
+    data_dir: &Path,
+    on_bytes: impl Fn(u64, u64) + Send + Sync,
+) -> Result<PathBuf, UpdateTrouble> {
+    if CHANNEL != "stable"
+        || artifact.platform != Platform::Linux as i32
+        || artifact.kind != LauncherArtifactKind::RawExecutable as i32
+    {
+        return download_artifact(transport, base_url, artifact, staging, on_bytes).await;
+    }
+
+    let cache = data_dir.join("updates").join("stable-linux");
+    let staged = staging.join("verified-linux");
+    let cached = cache.clone();
+    let target = staged.clone();
+    let expected = artifact.clone();
+    if tokio::task::spawn_blocking(move || copy_verified(&cached, &target, &expected))
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        tracing::info!("используем проверенное обновление Linux с диска");
+        return Ok(staged);
+    }
+    let file = download_artifact(transport, base_url, artifact, staging, on_bytes).await?;
+    let source = file.clone();
+    let expected = artifact.clone();
+    if !tokio::task::spawn_blocking(move || copy_verified(&source, &cache, &expected))
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        tracing::warn!("не удалось сохранить локальную копию обновления Linux");
+    }
+    Ok(file)
+}
+
+fn copy_verified(source: &Path, dest: &Path, artifact: &LauncherArtifact) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read, Write};
+    let invalid = || std::io::Error::from(ErrorKind::InvalidData);
+    let object = artifact.object.as_ref().ok_or_else(invalid)?;
+    let hash = object.hash.as_ref().ok_or_else(invalid)?;
+    let meta = source.symlink_metadata()?;
+    if !meta.is_file()
+        || meta.len() != object.size
+        || hash.algo != crate::proto::core::v1::HashAlgo::Blake3 as i32
+    {
+        return Err(invalid());
+    }
+    let parent = dest.parent().ok_or_else(invalid)?;
+    std::fs::create_dir_all(parent)?;
+    let mut draft = tempfile::NamedTempFile::new_in(parent)?;
+    let mut input = std::fs::File::open(source)?.take(object.size.saturating_add(1));
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        draft.write_all(&buf[..n])?;
+    }
+    if hasher.count() != object.size || hasher.finalize().as_bytes().as_slice() != hash.value {
+        return Err(invalid());
+    }
+    draft.as_file().sync_all()?;
+    draft.persist(dest).map_err(|error| error.error)?;
+    Ok(())
+}
+
 pub async fn download_artifact(
     transport: &Transport,
     base_url: &str,
@@ -357,7 +432,7 @@ pub async fn download_artifact(
     file.sync_all().map_err(|e| storage("write package", e))?;
     drop(file);
 
-    if hasher.finalize().to_hex().to_string() != expected {
+    if done != limit || hasher.finalize().to_hex().to_string() != expected {
         let _ = std::fs::remove_file(&dest);
         return Err(UpdateTrouble::Damaged);
     }
@@ -449,6 +524,78 @@ mod tests {
                 assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"payload");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn linux_update_reuses_only_verified_bytes_across_install_locations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("UpdatingUniverse");
+        let cache = data.join("updates/stable-linux");
+        let transport = Transport::new(crate::transport::default_http_client());
+        let mut item = artifact(
+            Platform::Linux,
+            LauncherArtifactKind::RawExecutable,
+            "UpdatingUniverse-linux",
+        );
+        let object = item.object.as_mut().unwrap();
+        object.size = 7;
+        object.hash = Some(Hash {
+            algo: crate::proto::core::v1::HashAlgo::Blake3 as i32,
+            value: blake3::hash(b"payload").as_bytes().to_vec(),
+        });
+        let first = temp.path().join("Downloads/.laminara-update");
+        let second = temp.path().join("bin/.laminara-update");
+        if CHANNEL == "preview" {
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::write(&cache, b"payload").unwrap();
+            assert_eq!(
+                obtain_artifact(
+                    &transport,
+                    "http://127.0.0.1:1",
+                    &item,
+                    &first,
+                    &data,
+                    |_, _| {}
+                )
+                .await
+                .unwrap_err(),
+                UpdateTrouble::PreviewDenied
+            );
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npayload")
+                .await
+                .unwrap();
+        };
+        let (_, downloaded) = tokio::join!(
+            serve,
+            obtain_artifact(&transport, &base, &item, &first, &data, |_, _| {})
+        );
+        std::fs::remove_file(downloaded.unwrap()).unwrap();
+        drop(listener);
+        let reopened = Transport::default();
+        let reused = obtain_artifact(&reopened, &base, &item, &second, &data, |_, _| {
+            panic!("network transfer")
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&reused).unwrap(), b"payload");
+        std::fs::write(&cache, b"corrupt").unwrap();
+        assert!(
+            obtain_artifact(&reopened, &base, &item, &first, &data, |_, _| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&reused).unwrap(), b"payload");
     }
 
     #[test]

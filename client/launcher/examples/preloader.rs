@@ -55,33 +55,18 @@ fn draw(window: &LoaderWindow, out: &Path) {
         file: Some((3, 8)),
     };
     let speed = Some(4.0 * MB as f64);
-    dress(window, Part::App, &lines(Part::App, &app, speed), None);
+    dress(window, &lines(Part::App, &app, speed), None);
     save("launcher.png", 0.0);
-    dress(
-        window,
-        Part::Media,
-        &lines(Part::Media, &media, speed),
-        None,
-    );
+    dress(window, &lines(Part::Media, &media, speed), None);
     save("media.png", 1.9);
-    dress(
-        window,
-        Part::App,
-        &lines(Part::App, &Stage::Checking, None),
-        None,
-    );
+    dress(window, &lines(Part::App, &Stage::Checking, None), None);
     save("checking.png", 0.8);
     for (name, trouble) in [
         ("offline.png", UpdateTrouble::Unreachable(String::new())),
         ("damaged.png", UpdateTrouble::Damaged),
     ] {
         let failed = Trouble::App(trouble);
-        dress(
-            &window,
-            Part::App,
-            &lines(Part::App, &app, None),
-            Some(&failed),
-        );
+        dress(&window, &lines(Part::App, &app, None), Some(&failed));
         save(name, 1.0);
     }
     // One round of the mark. The download in it is an example, not a measure.
@@ -93,7 +78,7 @@ fn draw(window: &LoaderWindow, out: &Path) {
             total: Some(60 * MB),
             file: None,
         };
-        dress(window, Part::App, &lines(Part::App, &stage, speed), None);
+        dress(window, &lines(Part::App, &stage, speed), None);
         save(&format!("frame-{frame:02}.png"), share * RHYTHM);
     }
 }

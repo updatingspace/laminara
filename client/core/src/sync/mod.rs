@@ -93,7 +93,7 @@ fn read_ledger(path: &Path) -> Result<Ledger, CoreError> {
             return Err(CoreError::Sync(format!(
                 "не прочитать журнал владения {}: {error}",
                 path.display()
-            )))
+            )));
         }
     };
     let mut bytes = Vec::new();
@@ -285,6 +285,7 @@ struct Meter<'a> {
     bytes_total: u64,
     files_done: AtomicU64,
     bytes_done: AtomicU64,
+    received: AtomicU64,
     current: std::sync::Mutex<Option<String>>,
     last: std::sync::Mutex<Option<Instant>>,
 }
@@ -324,6 +325,9 @@ impl Meter<'_> {
     }
 
     fn publish(&self, force: bool) {
+        if self.files_total == 0 {
+            return;
+        }
         {
             let Ok(mut last) = self.last.lock() else {
                 return;
@@ -398,7 +402,7 @@ async fn download_or_abort(
     object: &Wanted,
     meter: &Meter<'_>,
     abort: &CancellationToken,
-) -> Result<u64, CoreError> {
+) -> Result<(), CoreError> {
     if abort.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -409,7 +413,7 @@ async fn download_or_abort(
     if result.is_err() {
         abort.cancel();
     }
-    result.map(|()| object.size)
+    result
 }
 
 async fn download(
@@ -649,6 +653,9 @@ async fn fetch(
                 break;
             }
         };
+        meter
+            .received
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         if *counted + chunk.len() as u64 > wanted.size {
             empty_partial(&mut file, counted, meter)
                 .await
@@ -850,6 +857,7 @@ fn replace_file_with(
 
 enum Action {
     Skip,
+    Repack,
     Link,
     Seed,
     Leave,
@@ -973,9 +981,7 @@ fn prepare_sync(
         let (action, released) = match policy {
             FilePolicy::UserWritable => plan_user_writable(&dest, prior),
             _ => (
-                plan_immutable(cas_dir, &wanted, &dest, prior, |bytes| {
-                    checks.advance(bytes)
-                })?,
+                plan_immutable(cas_dir, &wanted, &dest, |bytes| checks.advance(bytes))?,
                 false,
             ),
         };
@@ -1095,13 +1101,14 @@ pub async fn sync(
         bytes_total: wanted.iter().map(|object| object.size).sum(),
         files_done: AtomicU64::new(0),
         bytes_done: AtomicU64::new(resumable),
+        received: AtomicU64::new(0),
         current: std::sync::Mutex::new(None),
         last: std::sync::Mutex::new(None),
     };
     meter.publish(true);
 
     let abort = cancel.child_token();
-    let results: Vec<Result<u64, CoreError>> = stream::iter(0..wanted.len())
+    let results: Vec<Result<(), CoreError>> = stream::iter(0..wanted.len())
         .map(|index| {
             download_or_abort(transport, base_url, cas_dir, &wanted[index], &meter, &abort)
         })
@@ -1111,14 +1118,10 @@ pub async fn sync(
     meter.publish(true);
 
     let mut downloaded = 0u64;
-    let mut bytes_downloaded = 0u64;
     let mut failure: Option<CoreError> = None;
     for result in results {
         match result {
-            Ok(size) => {
-                downloaded += 1;
-                bytes_downloaded += size;
-            }
+            Ok(()) => downloaded += 1,
             Err(error) => {
                 let replaces = match &failure {
                     None => true,
@@ -1145,6 +1148,13 @@ pub async fn sync(
         let cas_path = cas_dir.join(object_key(file.algo, &file.value)?);
         let (placement, released) = match item.action {
             Action::Skip => (Placement::Copy, false),
+            Action::Repack => {
+                // Detach shared inodes and repair modes without changing the source in place.
+                let placement =
+                    materialize_immutable(profile_dir, &item.dest, &item.dest, file.executable)?;
+                linked += 1;
+                (placement, false)
+            }
             Action::Leave => {
                 let was_managed = previous.get(&file.path).is_some_and(|entry| {
                     entry.placement == Placement::Hardlink
@@ -1157,7 +1167,7 @@ pub async fn sync(
                         return Err(CoreError::Sync(format!(
                             "не проверить файл {}: {error}",
                             item.dest.display()
-                        )))
+                        )));
                     }
                 };
                 if let Some(metadata) = existing.as_ref() {
@@ -1217,7 +1227,7 @@ pub async fn sync(
         downloaded,
         skipped,
         linked,
-        bytes_downloaded,
+        bytes_downloaded: meter.received.load(Ordering::Relaxed),
         pruned,
     })
 }
@@ -1546,34 +1556,30 @@ fn plan_immutable(
     cas_dir: &Path,
     file: &Wanted,
     dest: &Path,
-    previous: Option<&OwnedEntry>,
     on_bytes: impl FnMut(u64) -> Result<(), CoreError>,
 ) -> Result<Action, CoreError> {
-    let cas_path = cas_dir.join(object_key(file.algo, &file.value)?);
-    let Some(dest_meta) = safety::regular_metadata(dest)? else {
+    let Some(meta) = safety::regular_metadata(dest)? else {
         return Ok(Action::Link);
     };
-    if !is_read_only(&dest_meta) || dest_meta.len() != file.size {
+    // Ownership records help prune old files. Only the signed manifest and
+    // the bytes on disk determine whether this file needs a download.
+    if meta.len() != file.size
+        || !file_matches_with(dest, file.algo, &file.hex, Some(file.size), on_bytes)?
+    {
         return Ok(Action::Link);
+    }
+    let cas_path = cas_dir.join(object_key(file.algo, &file.value)?);
+    if !is_read_only(&meta) || same_file(dest, &cas_path) || has_hardlinks(dest, &meta)? {
+        return Ok(Action::Repack);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if dest_meta.permissions().mode() & 0o111 != object_mode(file.executable) & 0o111 {
-            return Ok(Action::Link);
+        if meta.permissions().mode() & 0o111 != object_mode(file.executable) & 0o111 {
+            return Ok(Action::Repack);
         }
     }
-    if same_file(dest, &cas_path) || has_hardlinks(dest, &dest_meta)? {
-        return Ok(Action::Link);
-    }
-    if previous.is_some_and(|entry| {
-        entry.placement == Placement::Copy && entry.object_hash == file.hex && !entry.released
-    }) && file_matches_with(dest, file.algo, &file.hex, Some(file.size), on_bytes)?
-    {
-        Ok(Action::Skip)
-    } else {
-        Ok(Action::Link)
-    }
+    Ok(Action::Skip)
 }
 
 fn prune(
@@ -2673,7 +2679,9 @@ mod tests {
         )
         .await;
 
-        outcome.expect("a full answer to a range request must restart the file, not corrupt it");
+        let outcome = outcome
+            .expect("a full answer to a range request must restart the file, not corrupt it");
+        assert_eq!(outcome.bytes_downloaded, 50_000 + content.len() as u64);
         assert_eq!(
             std::fs::read(temp.path().join("build/mods/a.jar")).unwrap(),
             content
@@ -2886,6 +2894,82 @@ mod tests {
                 assert!(!partial.exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn installed_files_survive_loss_of_the_ledger_and_object_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let profile = root.join("build");
+        let installed = profile.join("mods/a.jar");
+        let content = b"unchanged mod";
+        let server = object_server(content.to_vec(), vec![Reply::Serve]).await;
+        let mut manifest = one_file_manifest("mods/a.jar", content);
+        for path in ["config/client.toml", "options.txt", "crash-reports/old.txt"] {
+            let dest = profile.join(path);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, b"player data").unwrap();
+            let mut file = one_file_manifest(path, b"default").files.pop().unwrap();
+            file.policy = FilePolicy::UserWritable as i32;
+            manifest.files.push(file);
+        }
+        let first = sync_one(&server.base_url, root, &manifest).await.0.unwrap();
+        assert_eq!(first.downloaded, 1);
+        let original = std::fs::metadata(&installed).unwrap().modified().unwrap();
+        std::fs::rename(root.join("objects"), root.join("old-cache")).unwrap();
+        std::fs::remove_file(profile.join(".laminara/installed.json")).unwrap();
+        let (second, events) = sync_one(&server.base_url, root, &manifest).await;
+        let second = second.unwrap();
+        assert_eq!(second.downloaded, 0);
+        assert_eq!(second.linked, 0);
+        assert_eq!(second.bytes_downloaded, 0);
+        assert!(downloading(&events).is_empty());
+        assert_eq!(
+            std::fs::metadata(&installed).unwrap().modified().unwrap(),
+            original
+        );
+        assert!(verify_contents(&profile, &profile.join(".laminara")).is_empty());
+        for path in ["config/client.toml", "options.txt", "crash-reports/old.txt"] {
+            assert_eq!(std::fs::read(profile.join(path)).unwrap(), b"player data");
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        // A later publication changes only one server-controlled file.
+        let changed = b"new server settings";
+        let server = object_server(changed.to_vec(), vec![Reply::Serve]).await;
+        manifest.files.push(
+            one_file_manifest("defaultconfigs/server.toml", changed)
+                .files
+                .pop()
+                .unwrap(),
+        );
+        let third = sync_one(&server.base_url, root, &manifest).await.0.unwrap();
+        assert_eq!(third.downloaded, 1);
+        assert_eq!(third.bytes_downloaded, changed.len() as u64);
+        assert_eq!(third.linked, 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read(profile.join("defaultconfigs/server.toml")).unwrap(),
+            changed
+        );
+        assert_eq!(
+            std::fs::metadata(&installed).unwrap().modified().unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_cache_does_not_require_a_download_for_a_local_mode_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("build/mods/a.jar");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"mod").unwrap();
+        let server = object_server(b"mod".to_vec(), vec![Reply::Serve]).await;
+        let manifest = one_file_manifest("mods/a.jar", b"mod");
+        let (outcome, _) = sync_one(&server.base_url, temp.path(), &manifest).await;
+        assert_eq!(outcome.unwrap().downloaded, 0);
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert!(is_read_only(&std::fs::metadata(path).unwrap()));
     }
 
     #[tokio::test]

@@ -234,8 +234,6 @@ export global Universe {
 export global Loader {
     in property <image> scene;
     in property <image> mark;
-    /// 0 the launcher, 1 the media. Only the view depends on it.
-    in property <int> tab;
     in property <string> title;
     in property <string> left;
     in property <string> right;
@@ -245,7 +243,6 @@ export global Loader {
     in property <bool> moving;
     in property <float> sweep;
     in property <bool> failed;
-    callback pick(int);
     callback retry();
     callback leave();
     callback drag();

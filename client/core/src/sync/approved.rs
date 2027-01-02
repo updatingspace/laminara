@@ -573,6 +573,46 @@ for f in "$2"/mods/*.jar; do printf "%s\n" "${f##*/}"; done
     }
 
     #[tokio::test]
+    async fn aef_reopens_the_verified_catalogue_in_a_new_process() {
+        const ROOT: &str = "LAMINARA_TEST_REOPEN_AEF";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let profile = root.join("AEF");
+            let manifest = signed(&root.join("fixture"));
+            install(
+                &profile,
+                &root.join("empty-cache"),
+                &manifest,
+                &FeatureSelection::default(),
+            )
+            .await;
+            assert_eq!(
+                fs::read(profile.join(catalogue_path("mods/base.jar"))).unwrap(),
+                b"official"
+            );
+            assert_eq!(
+                fs::read(profile.join("mods/base.jar")).unwrap(),
+                b"personal"
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("AEF");
+        let cas = root.path().join("cas");
+        install(&profile, &cas, &signed(&cas), &FeatureSelection::default()).await;
+        fs::create_dir_all(profile.join("mods")).unwrap();
+        fs::write(profile.join("mods/base.jar"), b"personal").unwrap();
+        fs::remove_file(profile.join(".laminara").join(LEDGER_FILE)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("aef_reopens_the_verified_catalogue_in_a_new_process")
+            .env(ROOT, root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(profile.join(".laminara").join(LEDGER_FILE).exists());
+    }
+
+    #[tokio::test]
     async fn isolated_game_uses_only_selected_catalogue_jars_and_repairs_modified_content() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("AEF");

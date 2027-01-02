@@ -105,8 +105,8 @@ pub fn lines(part: Part, stage: &Stage, speed: Option<f64>) -> Lines {
             ..match (app, updated) {
                 (true, true) => say("Лаунчер обновлён", &format!("Версия {VERSION}")),
                 (true, false) => say("Лаунчер актуален", &format!("Версия {VERSION}")),
-                (false, true) => say("Медиа готовы", "Обновили обложки"),
-                (false, false) => say("Медиа готовы", "Обложки актуальны"),
+                (false, true) => say("Обложки обновлены", "Готово к запуску"),
+                (false, false) => say("Лаунчер готов", "Открываем окно"),
             }
         },
     }
@@ -227,8 +227,6 @@ struct Loader {
     failure: RefCell<Option<Trouble>>,
     running: Cell<bool>,
     tried: Cell<bool>,
-    /// The tab the player chose. Until then the window follows the work.
-    picked: Cell<Option<Part>>,
     meters: RefCell<[RateMeter; 2]>,
     speeds: Cell<[Option<f64>; 2]>,
     scene: dusk::Scene,
@@ -255,7 +253,6 @@ pub(crate) fn run(state: Arc<AppState>) -> Result<(), slint::PlatformError> {
         failure: RefCell::new(None),
         running: Cell::new(false),
         tried: Cell::new(false),
-        picked: Cell::new(None),
         meters: RefCell::new([RateMeter::new(), RateMeter::new()]),
         speeds: Cell::new([None, None]),
         scene: dusk::Scene::new(),
@@ -313,12 +310,6 @@ impl Loader {
                 });
             }};
         }
-        on!(on_pick, |loader, tab| {
-            loader
-                .picked
-                .set(Some(if tab == 0 { Part::App } else { Part::Media }));
-            loader.paint();
-        });
         on!(on_retry, |loader| loader.start());
         on!(on_leave, |_loader| {
             let _ = slint::quit_event_loop();
@@ -357,7 +348,6 @@ impl Loader {
         };
         *self.meters.borrow_mut() = [RateMeter::new(), RateMeter::new()];
         self.speeds.set([None, None]);
-        self.picked.set(None);
         self.paint();
         let first = !self.tried.replace(true);
         if first {
@@ -447,29 +437,16 @@ impl Loader {
         });
     }
 
-    /// Centres the window and leaves only the card and the two tabs of it.
+    /// Centre the progress card and round its corners.
     fn cut(&self) {
         use slint::winit_030::{WinitWindowAccessor, winit};
-        let tab = |left: f32, width: f32| super::shape::Round {
-            left,
-            top: 406.0,
-            width,
-            height: 38.0,
-            radius: 19.0,
-        };
-        let left = self.window.get_tabs_left();
-        let (one, two) = (self.window.get_tab_first(), self.window.get_tab_second());
-        let parts = [
-            super::shape::Round {
-                left: 0.0,
-                top: 0.0,
-                width: 392.0,
-                height: 392.0,
-                radius: 20.0,
-            },
-            tab(left, one),
-            tab(left + one + 8.0, two),
-        ];
+        let parts = [super::shape::Round {
+            left: 0.0,
+            top: 0.0,
+            width: 392.0,
+            height: 392.0,
+            radius: 20.0,
+        }];
         let window = self.window.window();
         super::centre(window);
         window.with_winit_window(|window: &winit::window::Window| {
@@ -488,7 +465,7 @@ impl Loader {
             let news = self.news();
             (news.app.clone(), news.media.clone())
         };
-        let following = if matches!(app, Stage::Done { .. }) {
+        let part = if matches!(app, Stage::Done { .. }) {
             Part::Media
         } else {
             Part::App
@@ -502,14 +479,12 @@ impl Loader {
             }
         }
         self.speeds.set(speeds);
-        let part = self.picked.get().unwrap_or(following);
         let (stage, speed) = match part {
             Part::App => (&app, speeds[0]),
             Part::Media => (&media, speeds[1]),
         };
         dress(
             &self.window,
-            part,
             &lines(part, stage, speed),
             self.failure.borrow().as_ref(),
         );
@@ -546,10 +521,8 @@ pub fn picture(shown: &Shown, scene: &dusk::Scene, seconds: Option<f64>, with_sc
     shown.set_sweep(dusk::sweep(seconds));
 }
 
-/// A failure takes both tabs: neither of them leads past it.
-pub fn dress(window: &LoaderWindow, part: Part, lines: &Lines, failure: Option<&Trouble>) {
+pub fn dress(window: &LoaderWindow, lines: &Lines, failure: Option<&Trouble>) {
     let shown = window.global::<Shown>();
-    shown.set_tab(i32::from(part == Part::Media));
     shown.set_failed(failure.is_some());
     if let Some(trouble) = failure {
         let (title, text) = excuse(trouble);

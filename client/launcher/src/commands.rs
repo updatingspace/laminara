@@ -742,11 +742,12 @@ pub async fn sync_profile(
     match run_sync(state, &profile, on_event.clone(), cancel).await {
         Ok(outcome) => {
             tracing::info!(
-                "sync finished for {profile}: downloaded={} linked={} skipped={} pruned={}",
+                "sync finished for {profile}: downloaded={} linked={} skipped={} pruned={} received_bytes={}",
                 outcome.downloaded,
                 outcome.linked,
                 outcome.skipped,
-                outcome.pruned
+                outcome.pruned,
+                outcome.bytes_downloaded
             );
             on_event(SyncEvent::Finished);
             Ok(())

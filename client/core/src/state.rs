@@ -528,11 +528,12 @@ impl Core {
             .current_base_url()
             .ok_or_else(|| UpdateTrouble::Unreachable("no endpoint".into()))?;
         let staging = update::staging_dir(package.target()?);
-        update::download_artifact(
+        update::obtain_artifact(
             &self.transport,
             &base,
             &package.artifact,
             &staging,
+            &self.paths.data_dir,
             on_bytes,
         )
         .await

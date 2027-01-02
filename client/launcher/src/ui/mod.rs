@@ -814,7 +814,11 @@ impl App {
                     bytes_total,
                     current_path,
                 } = progress;
-                let (bytes_per_second, seconds_left) = model.meter.sample(bytes_done, bytes_total);
+                let (bytes_per_second, seconds_left) = if stage == SyncStage::Downloading {
+                    model.meter.sample(bytes_done, bytes_total)
+                } else {
+                    (None, None)
+                };
                 model.sync = Some(SyncView {
                     stage: match stage {
                         SyncStage::Planning => SyncShown::Planning,
@@ -833,6 +837,11 @@ impl App {
             SyncEvent::Finished => {
                 if let Some(sync) = model.sync.as_mut() {
                     sync.stage = final_stage;
+                    sync.files_total = 0;
+                    sync.bytes_total = 0;
+                    sync.current_path = None;
+                    sync.bytes_per_second = None;
+                    sync.seconds_left = None;
                 }
             }
         }
@@ -1243,9 +1252,11 @@ fn render_sync(store: &Store<'_>, model: &ModelState) {
     let stage = sync.map(|sync| sync.stage).unwrap_or(SyncShown::Planning);
     store.set_sync_stage(
         match stage {
-            SyncShown::Planning => "Проверка файлов",
-            SyncShown::Downloading => "Загрузка",
-            SyncShown::Updating => "Обновление лаунчера",
+            SyncShown::Planning => "Проверяем файлы на диске",
+            SyncShown::Downloading => "Скачиваем файлы",
+            SyncShown::Updating => sync
+                .and_then(|view| view.current_path.as_deref())
+                .unwrap_or("Проверяем версию лаунчера"),
             SyncShown::Done => "Установлено",
             SyncShown::Launching => "Проверяю файлы и запускаю игру",
         }
@@ -1260,7 +1271,13 @@ fn render_sync(store: &Store<'_>, model: &ModelState) {
         .unwrap_or(0.0);
     store.set_sync_fraction(fraction);
     let amount = match sync {
-        Some(sync) if sync.bytes_total > 0 => {
+        Some(sync) if sync.stage == SyncShown::Planning && sync.files_total > 0 => {
+            format!(
+                "Проверено файлов: {} из {}",
+                sync.files_done, sync.files_total
+            )
+        }
+        Some(sync) if sync.stage != SyncShown::Launching && sync.bytes_total > 0 => {
             format!(
                 "{} / {}",
                 format::bytes(sync.bytes_done),
@@ -1272,7 +1289,7 @@ fn render_sync(store: &Store<'_>, model: &ModelState) {
     };
     store.set_sync_amount(amount.into());
     store.set_sync_files(
-        sync.filter(|sync| sync.files_total > 0)
+        sync.filter(|sync| sync.stage == SyncShown::Downloading && sync.files_total > 0)
             .map(|sync| {
                 format!(
                     "{} / {} {}",
