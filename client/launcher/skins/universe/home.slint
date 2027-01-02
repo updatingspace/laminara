@@ -262,7 +262,8 @@ component Notice inherits Press {
 }
 
 component Selector inherits Press {
-    label: Universe.has-world ? "Выбрать сервер. " + Universe.world.name + ". " + Universe.world.spoken : "Нет доступных серверов";
+    property <string> empty-label: Universe.catalogue-trouble == "" ? "Нет серверов" : "Список недоступен";
+    label: Universe.has-world ? "Выбрать сервер. " + Universe.world.name + ". " + Universe.world.spoken : root.empty-label;
     enabled: Universe.has-world;
     width: row.preferred-width;
     height: 46px;
@@ -287,7 +288,7 @@ component Selector inherits Press {
             }
         }
         Words {
-            text: Universe.has-world ? Universe.world.name : "Нет серверов";
+            text: Universe.has-world ? Universe.world.name : root.empty-label;
             font-size: 15px;
             font-weight: 640;
             color: root.tone;
@@ -565,7 +566,7 @@ export component HomePage inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Primary {
-                text: "Повторить";
+                text: Universe.catalogue-login-required ? "Войти снова" : Store.busy ? "Проверяем…" : "Повторить";
                 border-radius: 24px;
                 enabled: !Store.busy;
                 clicked => {

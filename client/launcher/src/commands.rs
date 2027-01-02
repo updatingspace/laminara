@@ -191,7 +191,8 @@ async fn renew_if_stale(state: &AppState) -> Result<(), CoreError> {
     }
 }
 
-async fn renew(state: &AppState) -> Result<(), CoreError> {
+/// The caller must hold the account operation lock across the rotation.
+pub(crate) async fn renew(state: &AppState) -> Result<(), CoreError> {
     let Some((endpoint_id, uuid, _)) = state.auth.identity() else {
         return Ok(());
     };

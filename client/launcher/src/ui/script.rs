@@ -109,6 +109,8 @@ impl App {
             ("approve", _) => assert!(self.state.demo.decide(rest.parse().ok()), "no request"),
             ("notice", _) => self.state.demo.show_notice(rest == "on"),
             ("down", _) => self.state.demo.go_down(rest == "on"),
+            ("catalogue-down", _) => self.state.demo.catalogue_down(rest == "on"),
+            ("revoke-logins", _) => self.state.demo.revoke_logins(),
             ("revoke", _) => {
                 if let Some((person, project)) = rest.split_once(' ') {
                     self.state
@@ -172,6 +174,7 @@ impl App {
             "notice_open": shown.get_notice_open(),
             "photo": shown.get_current_photo(),
             "trouble": shown.get_catalogue_trouble().as_str(),
+            "login_required": shown.get_catalogue_login_required(),
             "error": if store.get_error_shown() { store.get_error_message().to_string() } else { String::new() },
             "settings": shown.get_settings_title().as_str(),
             "graphics": shown.get_graphics(),

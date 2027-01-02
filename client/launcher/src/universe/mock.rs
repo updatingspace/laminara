@@ -117,7 +117,12 @@ pub fn session_api(
     answer: impl Fn(&str, &HashMap<String, String>, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> String {
     serve(move |request| {
-        assert_eq!(request.method, "POST");
+        let method = if request.path == "/v1/me/projects" {
+            "GET"
+        } else {
+            "POST"
+        };
+        assert_eq!(request.method, method);
         let (status, body) = answer(&request.path, &request.headers, &request.body);
         Reply {
             status,
@@ -190,6 +195,7 @@ struct World {
     counter: u64,
     notice: bool,
     down: bool,
+    catalogue_down: bool,
     /// Person and project taken away.
     revoked: Vec<(usize, String)>,
     launches: Vec<String>,
@@ -232,6 +238,16 @@ impl Service {
 
     pub fn go_down(&self, down: bool) {
         lock(&self.world).down = down;
+    }
+
+    #[cfg(feature = "demo")]
+    pub fn catalogue_down(&self, down: bool) {
+        lock(&self.world).catalogue_down = down;
+    }
+
+    #[cfg(feature = "demo")]
+    pub fn revoke_logins(&self) {
+        lock(&self.world).sessions.clear();
     }
 
     pub fn revoke_project(&self, person: usize, project: &str) {
@@ -342,7 +358,7 @@ impl World {
 }
 
 fn answer(world: &mut World, address: &str, request: Request) -> Reply {
-    if world.down {
+    if world.down || (world.catalogue_down && request.path == "/v1/me/projects") {
         return Reply::empty(503);
     }
     let path = request.path.split('?').next().unwrap_or_default();

@@ -68,27 +68,28 @@ fn trouble(context: &str, error: IdentityError) -> Trouble {
     }
 }
 
-const LOGIN_OVER: &str = "Сессия истекла. Подтверди вход заново.";
+const LOGIN_OVER: &str = "Нужно снова подтвердить вход.";
+
+fn renewal_trouble(error: CoreError) -> Trouble {
+    tracing::warn!(%error, "вход не продлился");
+    match error {
+        CoreError::App { code, .. } if code == "unauthenticated" => Trouble::SignInAgain,
+        CoreError::Io(_) => Trouble::Unavailable(
+            "Не удалось прочитать сохранённый вход на этом устройстве. Повтори попытку.".into(),
+        ),
+        _ => Trouble::Unavailable(SERVICE_UNAVAILABLE.into()),
+    }
+}
 
 async fn pass(state: &AppState) -> Result<(IdentityClient, String), Trouble> {
     let Some(identity) = state.identity.clone() else {
         return Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()));
     };
-    match commands::fresh_access(state).await {
-        Ok(Some(access)) => Ok((identity, access)),
-        Ok(None) => Err(Trouble::SignInAgain),
-        Err(error) => {
-            tracing::warn!(%error, "вход не продлился");
-            Err(match error {
-                CoreError::App { code, .. } if code == "unauthenticated" => Trouble::SignInAgain,
-                CoreError::Io(_) => Trouble::Unavailable(
-                    "Не удалось прочитать сохранённый вход на этом устройстве. Повтори попытку."
-                        .into(),
-                ),
-                _ => Trouble::Unavailable(SERVICE_UNAVAILABLE.into()),
-            })
-        }
-    }
+    let access = commands::fresh_access(state)
+        .await
+        .map_err(renewal_trouble)?
+        .ok_or(Trouble::SignInAgain)?;
+    Ok((identity, access))
 }
 
 fn from_portal(project: PortalProject, has_features: bool) -> Project {
@@ -153,23 +154,31 @@ async fn portal_projects(
     access: &str,
     generation: u64,
 ) -> Result<Vec<PortalProject>, Trouble> {
-    let mut result = identity.projects(access).await;
-    if matches!(result, Err(IdentityError::LoginRequired)) {
-        // Rotation invalidates the previous access immediately, even for
-        // requests already in flight. Wait for the keeper, then retry once
-        // only if this same login now has a different token.
-        let current = {
-            let _operation = state.auth.operation.lock().await;
-            if state.auth.generation() != generation {
-                return Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()));
-            }
-            state.auth.access()
-        };
-        if let Some(current) = current.filter(|token| token != access) {
-            result = identity.projects(&current).await;
-        }
+    match identity.projects(access).await {
+        Err(IdentityError::LoginRequired) if !DEMO => {}
+        result => return result.map_err(|error| trouble("каталог миров", error)),
     }
-    result.map_err(|error| trouble("каталог миров", error))
+
+    // Only the access token was rejected. Reuse a concurrent rotation, or
+    // renew once under the same lock as the keeper and account switches.
+    let current = {
+        let _operation = state.auth.operation.lock().await;
+        if state.auth.generation() != generation {
+            return Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()));
+        }
+        if state.auth.access().as_deref() == Some(access) {
+            commands::renew(state).await.map_err(renewal_trouble)?;
+        }
+        state.auth.access().ok_or(Trouble::SignInAgain)?
+    };
+    match identity.projects(&current).await {
+        // A fresh login was accepted by the issuer. Do not loop or ask the
+        // player to replace it because the catalogue still rejects it.
+        Err(IdentityError::LoginRequired) => Err(Trouble::Unavailable(
+            "Вход подтверждён, но список миров пока недоступен. Повтори попытку.".into(),
+        )),
+        result => result.map_err(|error| trouble("каталог миров", error)),
+    }
 }
 
 pub async fn catalogue(state: &AppState) -> Result<Catalogue, Trouble> {
@@ -982,6 +991,95 @@ mod tests {
 
     #[cfg(not(feature = "demo"))]
     #[tokio::test]
+    async fn catalogue_retries_a_rejected_access_without_losing_the_login() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let url = crate::universe::mock::session_api(move |route, headers, body| {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            if route.ends_with("/Refresh") {
+                assert_eq!(body, b"\x0a\x03one");
+                match n {
+                    2 => (503, br#"{"code":"unavailable"}"#.to_vec()),
+                    4 => (
+                        200,
+                        b"\x0a\x14\x0a\x03new\x10\xff\xff\xff\xff\xff\xff\xff\xff\x7f\x1a\x03two"
+                            .to_vec(),
+                    ),
+                    _ => panic!("unexpected rotation {n}"),
+                }
+            } else {
+                assert_eq!(route, "/v1/me/projects");
+                let access = &headers["authorization"];
+                match n {
+                    0 => (503, Vec::new()),
+                    1 | 3 if access == "Bearer old" => (401, Vec::new()),
+                    5 if access == "Bearer new" => (200, br#"{"projects":[]}"#.to_vec()),
+                    _ => panic!("unexpected catalogue request {n}"),
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir, &url);
+        state.auth.store_refresh("main", "id", "one").await.unwrap();
+        let generation = signed_in(&state, i64::MAX);
+        let identity = state.identity.as_ref().unwrap();
+        for expected in [1, 3] {
+            let result = portal_projects(&state, identity, "old", generation).await;
+            assert!(matches!(result, Err(Trouble::Unavailable(_))), "{result:?}");
+            assert_eq!(count.load(Ordering::SeqCst), expected);
+            assert_eq!(
+                state.auth.load_refresh("main", "id").await.as_deref(),
+                Some("one")
+            );
+        }
+        let result = portal_projects(&state, identity, "old", generation)
+            .await
+            .unwrap();
+        assert!(result.is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+        assert_eq!(state.auth.generation(), generation);
+        assert_eq!(
+            state.auth.load_refresh("main", "id").await.as_deref(),
+            Some("two")
+        );
+        assert_eq!(state.auth.game_session().unwrap().access_token, "game");
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
+    async fn catalogue_requires_login_only_when_renewal_is_rejected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rotations = Arc::new(AtomicUsize::new(0));
+        let seen = rotations.clone();
+        let url = crate::universe::mock::session_api(move |route, _, _| {
+            if route.ends_with("/Refresh") {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (401, br#"{"code":"unauthenticated"}"#.to_vec())
+            } else {
+                (401, Vec::new())
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir, &url);
+        state.auth.store_refresh("main", "id", "one").await.unwrap();
+        let previous = signed_in(&state, i64::MAX);
+        let generation = signed_in(&state, i64::MAX);
+        let identity = state.identity.as_ref().unwrap();
+        // Ignore the old account. A replacement token rejected by the
+        // catalogue must not trigger another rotation either.
+        for (access, epoch) in [("old", previous), ("rotated", generation)] {
+            let result = portal_projects(&state, identity, access, epoch).await;
+            assert!(matches!(result, Err(Trouble::Unavailable(_))));
+        }
+        assert_eq!(rotations.load(Ordering::SeqCst), 0);
+        let result = portal_projects(&state, identity, "old", generation).await;
+        assert_eq!(result, Err(Trouble::SignInAgain));
+        assert_eq!(rotations.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(not(feature = "demo"))]
+    #[tokio::test]
     async fn an_open_launcher_recovers_after_a_refresh_outage() {
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1041,7 +1139,10 @@ mod tests {
         let during_grace = pass(&state).await.map(|(_, access)| access);
         state.auth.update_access("old".into(), 0);
         let expired = pass(&state).await.map(|(_, access)| access);
-        assert_eq!(expired, Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into())));
+        assert_eq!(
+            expired,
+            Err(Trouble::Unavailable(SERVICE_UNAVAILABLE.into()))
+        );
         assert_eq!(during_grace.as_deref(), Ok("old"));
         let (first, second) = tokio::join!(pass(&state), pass(&state));
         let (identity, access) = first.unwrap();

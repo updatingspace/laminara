@@ -231,6 +231,7 @@ struct State {
     profile_status: String,
     stats: Stats,
     stats_ticket: u64,
+    catalogue_ticket: u64,
     dialog: Option<Dialog>,
     care: Option<String>,
     faces: HashMap<String, Image>,
@@ -315,6 +316,7 @@ impl Universe {
                 profile_status: String::new(),
                 stats: Stats::Waiting,
                 stats_ticket: 0,
+                catalogue_ticket: 0,
                 dialog: None,
                 care: None,
                 faces: HashMap::new(),
@@ -1198,6 +1200,12 @@ impl App {
             }
             model.epoch
         };
+        // A retry can finish before a previous background request times out.
+        let ticket = {
+            let mut state = self.universe.state.borrow_mut();
+            state.catalogue_ticket += 1;
+            state.catalogue_ticket
+        };
         let state = self.state.clone();
         let found = on_core(async move { service::catalogue(&state).await }).await;
         let changed = {
@@ -1206,6 +1214,9 @@ impl App {
                 return;
             }
             let mut state = self.universe.state.borrow_mut();
+            if state.catalogue_ticket != ticket {
+                return;
+            }
             match found {
                 Ok(found) => {
                     let account = model
@@ -2439,6 +2450,7 @@ impl App {
             .find(|project| model.selected.as_ref() == Some(&project.id));
         shown.set_has_world(selected.is_some());
         shown.set_world(selected.map(world).unwrap_or_default());
+        shown.set_catalogue_login_required(state.signed_out);
         shown.set_catalogue_trouble(state.trouble.clone().unwrap_or_default().into());
         let now = chrono::Utc::now().timestamp_millis();
         let notice = selected
